@@ -1,0 +1,317 @@
+"""Meeting notes: transcript formatting, few-shot prompts, and cleanup of model output.
+
+The prompt is a system rule set, one worked example (example transcript as a user turn,
+example notes as the assistant turn), then the real input. That form was the one that
+worked on MiniCPM5-2B; strict JSON schemas did not work on these small models.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, replace
+
+from meetscribe.llm import ChatFn
+from meetscribe.models import Mark, Notes, Segment, Speaker, fmt_ts, parse_ts
+
+TURN_GAP_S = 2.0  # same speaker, gap below this: one transcript line
+NEAR_S = 15.0  # a cited timestamp must be within this of a segment
+CHARS_PER_TOKEN = 4
+FINAL_SINGLE_CHARS = 20_000 * CHARS_PER_TOKEN  # whole transcript in one call up to this
+FINAL_PART_CHARS = 12_000 * CHARS_PER_TOKEN  # map step: one part per call
+
+HEADINGS = ("TL;DR", "Decisions", "Action items", "Open questions", "Who said what")
+_HEADING_KEYS = {
+    "tl;dr": "TL;DR",
+    "tldr": "TL;DR",
+    "decisions": "Decisions",
+    "action items": "Action items",
+    "open questions": "Open questions",
+    "who said what": "Who said what",
+}
+# Final-notes only. The small model otherwise credits the person who asked for a task
+# (or the speaker who was named in it) instead of the person who agreed to do it.
+OWNER_RULE = (
+    "Action item owners are the people who agreed to do each task, even when someone else "
+    "asked for it."
+)
+_TS = re.compile(r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]")
+
+SYSTEM = (
+    "You write short, accurate meeting notes in English. The transcript may mix Hindi and English "
+    "(Hinglish); translate the meaning to English. Only include things actually said. A decision is "
+    "something the group agreed on. An action item is a task someone agreed to do. Keep the exact "
+    "headings from the example. Write 'None' under a heading with nothing."
+)
+
+EXAMPLE_TRANSCRIPT = "\n".join([
+    "[00:00:03] Sam: Hi all, quick sync on the website redesign.",
+    "[00:00:10] Meera: Designs are ready, maine Figma link share kar diya hai.",
+    "[00:00:21] Sam: Great. Then let's freeze the design today.",
+    "[00:00:30] Tom: Who will do the mobile version? I can take it, by Monday.",
+    "[00:00:41] Meera: Hosting kahan karenge, Vercel ya Netlify? Not sure yet.",
+])
+
+EXAMPLE_NOTES = """\
+## TL;DR
+The team reviewed the finished website designs and froze them; Tom will build the mobile version.
+
+## Decisions
+- Freeze the website design today. — Sam [00:00:21]
+
+## Action items
+- Tom: build the mobile version (due Monday) [00:00:30]
+
+## Open questions
+- Host on Vercel or Netlify? — Meera [00:00:41]
+
+## Who said what
+- Sam: opened the sync; decided to freeze the design.
+- Meera: shared the Figma designs; asked where to host.
+- Tom: volunteered for the mobile version."""
+
+
+def _prompt(user_text: str) -> list[dict]:
+    """System rules, the worked example, then the real user turn."""
+    return [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": "Transcript:\n" + EXAMPLE_TRANSCRIPT},
+        {"role": "assistant", "content": EXAMPLE_NOTES},
+        {"role": "user", "content": user_text},
+    ]
+
+
+@dataclass
+class _Turn:
+    t0: float
+    speaker_id: str
+    texts: list[str]
+    t1: float
+
+
+def format_transcript(segments: list[Segment], speakers: dict[str, Speaker]) -> str:
+    """One line per turn: `[hh:mm:ss] Name: text`. Same-speaker segments with small gaps merge."""
+    turns: list[_Turn] = []
+    for seg in sorted(segments, key=lambda s: s.t0):
+        text = " ".join(seg.text.split())
+        if not text:
+            continue
+        if turns and turns[-1].speaker_id == seg.speaker_id and seg.t0 - turns[-1].t1 < TURN_GAP_S:
+            turns[-1].texts.append(text)
+            turns[-1].t1 = seg.t1
+        else:
+            turns.append(_Turn(seg.t0, seg.speaker_id, [text], seg.t1))
+    lines = []
+    for turn in turns:
+        sp = speakers.get(turn.speaker_id)
+        name = sp.name if sp else turn.speaker_id
+        lines.append(f"[{fmt_ts(turn.t0)}] {name}: {' '.join(turn.texts)}")
+    return "\n".join(lines)
+
+
+def _empty_notes(kind: str, model: str = "") -> Notes:
+    # No speech means no LLM call: the model would only invent content.
+    return Notes(kind=kind, markdown=clean_notes("", [], {}), generated_at=time.time(), model=model)
+
+
+def _require(reply: str) -> str:
+    if not reply.strip():
+        raise RuntimeError("model returned no notes (empty reply, or reasoning ran past max_tokens)")
+    return reply
+
+
+def live_notes(
+    chat: ChatFn,
+    segments: list[Segment],
+    speakers: dict[str, Speaker],
+    previous: Notes | None,
+    think: bool = False,
+) -> Notes:
+    """Update running notes. `segments` is the whole meeting so far; only the part after
+    `previous.upto_t` goes to the model, and timestamps are checked against all of it."""
+    since = previous.upto_t if previous is not None else None
+    new = [s for s in segments if since is None or s.t1 > since]
+    if not new:
+        return previous or _empty_notes("live")
+    transcript = format_transcript(new, speakers)
+    if previous is None or not previous.markdown.strip():
+        user = f"Transcript:\n{transcript}"
+    else:
+        user = (
+            f"Notes so far:\n{previous.markdown.strip()}\n\n"
+            f"New transcript since then:\n{transcript}\n\n"
+            "Write the full updated notes with the same headings."
+        )
+    reply = _require(chat(_prompt(user), think))
+    upto = max([since or 0.0] + [s.t1 for s in new])
+    return Notes(
+        kind="live",
+        markdown=clean_notes(reply, segments, speakers),
+        generated_at=time.time(),
+        upto_t=upto,
+    )
+
+
+def _marks_text(marks: list[Mark]) -> str:
+    if not marks:
+        return ""
+    lines = [
+        f"- [{fmt_ts(m.t)}] {' '.join(m.note.split()) or '(no note)'}"
+        for m in sorted(marks, key=lambda m: m.t)
+    ]
+    return "Moments the user flagged as important (give these weight):\n" + "\n".join(lines)
+
+
+def _split_parts(transcript: str, max_chars: int) -> list[str]:
+    """Split at line (turn) boundaries. A single over-long line gets its own part."""
+    parts: list[str] = []
+    cur: list[str] = []
+    size = 0
+    for line in transcript.split("\n"):
+        if cur and size + len(line) + 1 > max_chars:
+            parts.append("\n".join(cur))
+            cur, size = [], 0
+        cur.append(line)
+        size += len(line) + 1
+    if cur:
+        parts.append("\n".join(cur))
+    return parts
+
+
+def _answer(chat: ChatFn, user: str, think: bool) -> str:
+    reply = chat(_prompt(user), think)
+    if think and not reply.strip():
+        # Reasoning used the whole max_tokens budget and left no answer. Retry once without
+        # thinking so the meeting still gets notes.
+        reply = chat(_prompt(user), False)
+    return reply
+
+
+def final_notes(
+    chat: ChatFn,
+    segments: list[Segment],
+    speakers: dict[str, Speaker],
+    marks: list[Mark],
+    title: str,
+    think: bool = True,
+) -> Notes:
+    """Full notes for a finished meeting. Short transcripts take one call; long ones are
+    split into parts (map, no thinking), and the part notes are merged (reduce, thinking)."""
+    upto = max((s.t1 for s in segments), default=0.0)
+    transcript = format_transcript(segments, speakers)
+    if not transcript:
+        return _empty_notes("final")
+    head = [f"Meeting title: {title or 'Untitled'}"]
+    marks_text = _marks_text(marks)
+    if marks_text:
+        head.append(marks_text)
+
+    if len(transcript) <= FINAL_SINGLE_CHARS:
+        user = "\n\n".join([*head, f"Transcript:\n{transcript}", OWNER_RULE])
+        reply = _answer(chat, user, think)
+    else:
+        part_notes = []
+        for part in _split_parts(transcript, FINAL_PART_CHARS):
+            # Map: the live prompt, no thinking. Thinking is reserved for the merge.
+            reply_part = chat(_prompt(f"Transcript:\n{part}"), False)
+            if reply_part.strip():
+                part_notes.append(reply_part.strip())
+        merged = "\n\n".join(
+            f"Partial notes {i} (consecutive parts of the same meeting, in order):\n{notes}"
+            for i, notes in enumerate(part_notes, 1)
+        )
+        user = "\n\n".join([
+            *head,
+            merged,
+            "Merge the partial notes above into one set of full notes with the same headings. "
+            "Keep every decision, action item and open question.",
+            OWNER_RULE,
+        ])
+        reply = _answer(chat, user, think)
+    return Notes(
+        kind="final",
+        markdown=clean_notes(_require(reply), segments, speakers),
+        generated_at=time.time(),
+        upto_t=upto,
+    )
+
+
+def rename_in_notes(notes: Notes, old: str, new: str) -> Notes:
+    """Replace `old` with `new` as a whole word. "Speaker 1" leaves "Speaker 10" alone."""
+    if not old or old == new:
+        return notes
+    pattern = re.compile(rf"(?<!\w){re.escape(old)}(?!\w)")
+    return replace(notes, markdown=pattern.sub(lambda _: new, notes.markdown))
+
+
+def _heading_of(line: str) -> tuple[str, str] | None:
+    """If `line` opens a section, return (canonical name, or "" for an unknown heading; text
+    after the heading). Accepts '## Heading', '**Heading**' and plain 'Heading:', since the
+    small model drifts between these even when told the exact form."""
+    s = line.strip()
+    marked = s.startswith(("#", "**"))
+    name, _, rest = s.lstrip("#").strip().strip("*").partition(":")
+    name = " ".join(name.strip().strip("*").strip().lower().split())
+    if name in _HEADING_KEYS:
+        return _HEADING_KEYS[name], rest.strip()
+    if marked and name:
+        return "", rest.strip()
+    return None
+
+
+def _timestamps_ok(text: str, segments: list[Segment]) -> bool:
+    for m in _TS.finditer(text):
+        t = parse_ts(m.group(1))
+        if not any(s.t0 - NEAR_S <= t <= s.t1 + NEAR_S for s in segments):
+            return False
+    return True
+
+
+def _clean_section(heading: str, raw: list[str], segments: list[Segment]) -> list[str]:
+    out: list[str] = []
+    for line in raw:
+        s = line.strip()
+        if not s:
+            continue
+        text = s[2:].strip() if s.startswith(("- ", "* ")) else s
+        if text.lower().strip(" .") in ("none", "n/a", ""):
+            continue
+        if heading == "TL;DR":
+            out.append(text)  # the summary paragraph is kept whole; only bullets are checked
+        elif _timestamps_ok(text, segments):
+            out.append(f"- {text}")
+    return out
+
+
+def clean_notes(markdown: str, segments: list[Segment], speakers: dict[str, Speaker]) -> str:
+    """Force the five headings in order, drop preamble and unknown sections, drop bullets whose
+    cited time is not near any segment, and fill empty sections with `- None`.
+
+    `speakers` is unused today; it stays in the signature to match the architecture doc.
+    """
+    lines = markdown.replace("\r\n", "\n").split("\n")
+    sections: dict[str, list[str]] = {h: [] for h in HEADINGS}
+    current: str | None = None  # None: preamble, or an unknown section. Its text is dropped.
+    found = False
+    for line in lines:
+        head = _heading_of(line)
+        if head is not None:
+            name, rest = head
+            current = name or None
+            found = found or bool(name)
+            if current and rest:
+                sections[current].append(rest)  # "TL;DR: The team ..." keeps its inline text
+            continue
+        if current is not None:
+            sections[current].append(line)
+    if not found:
+        # No headings at all: the whole reply is the summary.
+        sections["TL;DR"] = lines
+
+    out: list[str] = []
+    for h in HEADINGS:
+        body = _clean_section(h, sections[h], segments)
+        out.append(f"## {h}")
+        out.extend(body or ["- None"])
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
