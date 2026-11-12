@@ -17,6 +17,12 @@ from meetscribe.models import ME_SPEAKER_ID, Speaker, Track
 
 SAMPLE_RATE = 16000
 VOICEBOOK_VERSION = 1
+# TitaNet still gives a usable (if noisy) embedding down to about half a second. Shorter
+# chunks are not embedded at all.
+EMBED_FLOOR_S = 0.5
+# A noisy short-chunk embedding is only trusted to pick among existing speakers, and only
+# when it is at least this close. Different voices sit near 0.2 or below with TitaNet-small.
+SOFT_MATCH = 0.3
 
 
 def _unit(v: np.ndarray) -> np.ndarray:
@@ -32,10 +38,12 @@ class Embedder:
             model=cfg.embedding_model, num_threads=2, debug=False, provider="cpu"
         )
         self._extractor = sherpa_onnx.SpeakerEmbeddingExtractor(ec)
-        self._min_samples = int(cfg.min_embed_s * SAMPLE_RATE)
+        self._min_samples = int(EMBED_FLOOR_S * SAMPLE_RATE)
 
     def embed(self, samples: np.ndarray) -> np.ndarray | None:
-        """None when the segment is shorter than min_embed_s or the model is not ready."""
+        """None when the segment is shorter than EMBED_FLOOR_S or the model is not ready.
+        Segments shorter than cfg.min_embed_s still get an embedding; SpeakerTracker treats
+        it as a weak hint (see `assign`)."""
         if len(samples) < self._min_samples:
             return None
         stream = self._extractor.create_stream()
@@ -132,9 +140,20 @@ class SpeakerTracker:
             if m:
                 self._n = max(self._n, int(m.group(1)))
 
-    def assign(self, track: Track, emb: np.ndarray | None) -> str:
+    def assign(self, track: Track, emb: np.ndarray | None, duration_s: float | None = None) -> str:
+        """Speaker id for one chunk. Chunks shorter than cfg.min_embed_s never create or move
+        a speaker: they join the closest existing voice if it is a plausible match, otherwise
+        the track's previous speaker."""
         if track == "me":
             return ME_SPEAKER_ID
+        if emb is not None and duration_s is not None and duration_s < self._cfg.min_embed_s:
+            q = _unit(np.asarray(emb, dtype=np.float32))
+            scored = [(float(np.dot(q, c)), sid) for sid, c in self._centroids.items()]
+            score, sid = max(scored, default=(-1.0, None))
+            if sid is not None and score >= SOFT_MATCH:
+                self._last_others = sid
+                return sid
+            emb = None
         if emb is None:
             # Too short to embed: attribute it to the track's previous speaker.
             if self._last_others is not None:

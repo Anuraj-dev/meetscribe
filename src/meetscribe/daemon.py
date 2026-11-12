@@ -63,7 +63,7 @@ class EmbedderLike(Protocol):
 
 
 class TrackerLike(Protocol):
-    def assign(self, track: Track, emb: np.ndarray | None) -> str: ...
+    def assign(self, track: Track, emb: np.ndarray | None, duration_s: float | None = None) -> str: ...
     @property
     def speakers(self) -> dict[str, Speaker]: ...
     def rename(self, speaker_id: str, name: str, remember: bool) -> Speaker: ...
@@ -400,7 +400,7 @@ class Daemon:
             emb = None
             if chunk.track == "others":  # only remote voices need a speaker embedding
                 emb = await asyncio.to_thread(backends.embedder.embed, chunk.samples)
-        speaker_id = active.tracker.assign(chunk.track, emb)
+        speaker_id = active.tracker.assign(chunk.track, emb, chunk.t1 - chunk.t0)
         speaker = active.tracker.speakers[speaker_id]
         seg = Segment(
             id=len(active.segments) + 1,

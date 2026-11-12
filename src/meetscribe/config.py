@@ -56,7 +56,7 @@ class SpeakersConfig:
     embedding_model: str = str(MODELS / "sherpa/nemo_en_titanet_small.onnx")
     threshold: float = 0.5  # join an existing in-meeting cluster at or above this cosine
     voicebook_threshold: float = 0.6  # auto-name from a remembered voice at or above this
-    min_embed_s: float = 1.0  # shorter segments inherit the track's previous speaker
+    min_embed_s: float = 1.0  # shorter chunks only join an existing voice, never create one
 
 
 @dataclass

@@ -105,7 +105,7 @@ class FakeTracker:
     def speakers(self) -> dict[str, Speaker]:
         return self._speakers
 
-    def assign(self, track: Track, emb: np.ndarray | None) -> str:
+    def assign(self, track: Track, emb: np.ndarray | None, duration_s: float | None = None) -> str:
         if track == "me":
             return "me"
         idx: int | None = None

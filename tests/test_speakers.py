@@ -111,6 +111,19 @@ def test_none_embedding_inherits_previous_others_speaker(tmp_path):
     assert t.assign("others", None) == "s2"
 
 
+def test_short_chunk_joins_the_closest_voice_without_moving_it(tmp_path):
+    t = _tracker(tmp_path)
+    a, b = _voice(10), _voice(20)
+    t.assign("others", a)
+    t.assign("others", b)  # b spoke last
+    before = t.centroid("s1")
+    weak_a = _unit(a + 1.2 * _voice(30))  # noisy short-chunk view of a: cosine ~0.6, under the join threshold
+    assert t.assign("others", weak_a, duration_s=0.8) == "s1"
+    assert np.allclose(t.centroid("s1"), before)  # a weak hint never updates a centroid
+    assert t.assign("others", _voice(40), duration_s=0.8) == "s1"  # unrelated short chunk: previous speaker
+    assert set(t.speakers) == {"me", "s1", "s2"}  # and never a new speaker
+
+
 def test_none_first_then_embedding_adopts_the_speaker(tmp_path):
     t = _tracker(tmp_path)
     first = t.assign("others", None)  # no previous speaker: a new one is created without a centroid
@@ -186,7 +199,7 @@ def test_embedder_returns_unit_vectors_and_skips_short_audio():
 
     audio, _ = sf.read(FIXTURES / "others.ogg", dtype="float32")
     emb = Embedder(Config().speakers)
-    assert emb.embed(audio[: 16000 // 2]) is None  # shorter than min_embed_s
+    assert emb.embed(audio[: int(16000 * 0.4)]) is None  # shorter than EMBED_FLOOR_S
     vec = emb.embed(audio[: 16000 * 3])
     assert vec is not None and vec.shape == (DIM,)
     assert float(np.linalg.norm(vec)) == pytest.approx(1.0, abs=1e-4)
@@ -237,7 +250,7 @@ def pipeline_run(tmp_path_factory):
     for c in chunks:
         stt.transcribe(c.samples)  # timed in test_stt; here it only proves the chain runs
         e = emb.embed(c.samples) if c.track == "others" else None
-        rows.append((c, tracker.assign(c.track, e)))
+        rows.append((c, tracker.assign(c.track, e, c.t1 - c.t0)))
 
     truth = json.loads((FIXTURES / "truth.json").read_text())["segments"]
     labelled = []  # (chunk, speaker_id, truth speaker id) for others-track chunks that overlap speech
@@ -274,12 +287,6 @@ def test_pipeline_gives_three_others_speakers_plus_me(pipeline_run):
 
 
 @pytest.mark.gpu
-@pytest.mark.xfail(
-    strict=True,
-    reason="Known: a 0.97 s VAD fragment (16.81-17.77 s, S1) is below min_embed_s, so it inherits "
-    "S2 from the previous turn. Embedding it instead would give cosine 0.45 to S1, under the 0.5 join "
-    "threshold, so it would open a fourth speaker. Needs a segmenter or tracker decision.",
-)
 def test_pipeline_every_chunk_matches_its_truth_speaker(pipeline_run):
     _, labelled = pipeline_run
     cluster_of_truth: dict[str, set[str]] = {}

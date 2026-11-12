@@ -123,7 +123,7 @@ class Transcriber:
 ```python
 class Embedder:
     def __init__(self, cfg: SpeakersConfig): ...   # sherpa_onnx.SpeakerEmbeddingExtractor
-    def embed(self, samples: np.ndarray) -> np.ndarray | None   # L2-normalized; None if < min_embed_s
+    def embed(self, samples: np.ndarray) -> np.ndarray | None   # L2-normalized; None if < 0.5 s
 
 class VoiceBook:
     def __init__(self, path: Path): ...            # loads voices.json if present
@@ -134,7 +134,7 @@ class VoiceBook:
 class SpeakerTracker:
     def __init__(self, cfg: SpeakersConfig, me_name: str, voicebook: VoiceBook,
                  existing: dict[str, Speaker] | None = None): ...
-    def assign(self, track: Track, emb: np.ndarray | None) -> str      # returns speaker_id
+    def assign(self, track: Track, emb: np.ndarray | None, duration_s: float | None = None) -> str  # speaker_id; chunks < min_embed_s only join the closest existing voice
     # track "me" -> "me" always. "others": cosine vs each cluster centroid; ≥ threshold joins
     # (update running-mean centroid); else new id "s<N>" named from voicebook.match() if any
     # (named=True), otherwise "Speaker <N>". emb None -> previous "others" speaker (or new if none).
