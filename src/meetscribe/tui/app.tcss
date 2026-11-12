@@ -53,17 +53,19 @@ LinePane:focus, MeetingsPane:focus {
 }
 
 #meetings {
-    width: 34;
+    width: 30;
+    height: 1fr;
     background: #13151b;
 }
 
 #transcript {
-    width: 1fr;
+    width: 3fr;
     padding: 0 1;
 }
 
 #notes {
-    width: 46;
+    width: 2fr;
+    min-width: 34;
     padding: 0 1;
 }
 
@@ -89,7 +91,7 @@ MeetingsPane:focus > .option-list--option-highlighted {
 }
 
 .segment .who {
-    width: 14;
+    width: 12;
     padding-right: 1;
 }
 
