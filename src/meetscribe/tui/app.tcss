@@ -1,0 +1,168 @@
+/* Studio console palette. Amber is the live accent; red is reserved for the REC tally. */
+
+Screen {
+    background: #13151b;
+    color: #e6e0d2;
+}
+
+#topbar {
+    height: 1;
+    padding: 0 1;
+    background: #1b1e27;
+}
+
+#status {
+    width: auto;
+    min-width: 16;
+    padding-right: 2;
+}
+
+#title {
+    width: 1fr;
+    padding-right: 2;
+}
+
+#meters {
+    width: auto;
+    padding-right: 2;
+}
+
+#busy {
+    width: auto;
+    max-width: 40;
+}
+
+#body {
+    height: 1fr;
+}
+
+LinePane, MeetingsPane {
+    border: round #343846;
+    border-title-color: #737889;
+    border-title-style: bold;
+    border-subtitle-color: #f0b45c;
+    scrollbar-background: #13151b;
+    scrollbar-color: #343846;
+    scrollbar-color-hover: #737889;
+    scrollbar-color-active: #f0b45c;
+}
+
+LinePane:focus, MeetingsPane:focus {
+    border: round #f0b45c;
+    border-title-color: #f0b45c;
+}
+
+#meetings {
+    width: 34;
+    background: #13151b;
+}
+
+#transcript {
+    width: 1fr;
+    padding: 0 1;
+}
+
+#notes {
+    width: 46;
+    padding: 0 1;
+}
+
+MeetingsPane > .option-list--option {
+    padding: 0 1;
+}
+
+MeetingsPane > .option-list--option-highlighted {
+    background: #262a36;
+}
+
+MeetingsPane:focus > .option-list--option-highlighted {
+    background: #3a2f1c;
+}
+
+.segment {
+    height: auto;
+}
+
+.segment .ts {
+    width: 9;
+    color: #737889;
+}
+
+.segment .who {
+    width: 14;
+    padding-right: 1;
+}
+
+.segment .body {
+    width: 1fr;
+    height: auto;
+}
+
+.segment.cursor {
+    background: #262a36;
+}
+
+.note {
+    height: auto;
+}
+
+.heading {
+    height: auto;
+    margin-top: 1;
+}
+
+.note.cursor, .heading.cursor {
+    background: #262a36;
+}
+
+.empty {
+    color: #737889;
+    padding: 1 0;
+}
+
+#search {
+    dock: bottom;
+    margin: 0 1;
+    border: round #f0b45c;
+    display: none;
+}
+
+/* Dialogs */
+
+ModalScreen {
+    align: center middle;
+    background: rgba(0, 0, 0, 0.55);
+}
+
+#dialog {
+    width: 64;
+    height: auto;
+    padding: 1 2;
+    border: round #f0b45c;
+    background: #1b1e27;
+}
+
+#dialog .dialog-title {
+    text-style: bold;
+    color: #f0b45c;
+    margin-bottom: 1;
+}
+
+#dialog .hint {
+    color: #737889;
+    margin-top: 1;
+}
+
+#dialog .buttons {
+    height: auto;
+    margin-top: 1;
+}
+
+#dialog .buttons Button {
+    margin-right: 1;
+}
+
+Footer {
+    background: #1b1e27;
+    color: #737889;
+}
