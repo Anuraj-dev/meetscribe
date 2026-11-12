@@ -41,7 +41,8 @@ SYSTEM = (
     "You write short, accurate meeting notes in English. The transcript may mix Hindi and English "
     "(Hinglish); translate the meaning to English. Only include things actually said. A decision is "
     "something the group agreed on. An action item is a task someone agreed to do. Keep the exact "
-    "headings from the example. Write 'None' under a heading with nothing."
+    "headings from the example. Write 'None' under a heading with nothing. Under 'Who said what', "
+    "write one line per person with what they said or did."
 )
 
 EXAMPLE_TRANSCRIPT = "\n".join([
@@ -280,6 +281,31 @@ def _clean_section(heading: str, raw: list[str], segments: list[Segment]) -> lis
             out.append(text)  # the summary paragraph is kept whole; only bullets are checked
         elif _timestamps_ok(text, segments):
             out.append(f"- {text}")
+    if heading == "Who said what":
+        out = _one_line_per_person(out)
+    return out
+
+
+def _one_line_per_person(bullets: list[str]) -> list[str]:
+    """Merge 'Who said what' bullets that name the same person; drop bare-name bullets
+    when that person also has a line with content. The small model often repeats people."""
+    order: list[str] = []
+    parts: dict[str, list[str]] = {}
+    names: dict[str, str] = {}
+    for bullet in bullets:
+        name, sep, said = bullet[2:].partition(":")
+        key = " ".join(name.lower().split()) if sep else " ".join(bullet[2:].lower().strip(" .").split())
+        if key not in parts:
+            order.append(key)
+            parts[key] = []
+            names[key] = name.strip() if sep else bullet[2:].strip(" .")
+        said = said.strip().rstrip(".")
+        if said and said not in parts[key]:
+            parts[key].append(said)
+    out = []
+    for key in order:
+        said = "; ".join(parts[key])
+        out.append(f"- {names[key]}: {said}." if said else f"- {names[key]}")
     return out
 
 

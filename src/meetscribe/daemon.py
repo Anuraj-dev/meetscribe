@@ -11,6 +11,7 @@ Backends are injected through `Backends`, so the whole daemon runs against fakes
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import contextlib
 import json
 import logging
@@ -705,14 +706,16 @@ class _LlmSummarizer:
         return self._server.chat(messages, think)
 
     def live(self, segments: list[Segment], speakers: dict[str, Speaker], previous: Notes | None) -> Notes:
-        return self._summarize.live_notes(
+        notes = self._summarize.live_notes(
             self._chat, segments, speakers, previous, think=self._cfg.notes.live_think
         )
+        return dataclasses.replace(notes, model=notes.model or self._server.model_name)
 
     def final(self, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str) -> Notes:
-        return self._summarize.final_notes(
+        notes = self._summarize.final_notes(
             self._chat, segments, speakers, marks, title, think=self._cfg.notes.final_think
         )
+        return dataclasses.replace(notes, model=self._server.model_name)
 
     def close(self) -> None:
         self._server.stop()

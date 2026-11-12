@@ -378,3 +378,21 @@ def test_gpu_final_notes_hinglish(tmp_path):
     actions = section(notes.markdown, "Action items")
     assert "Arjun" in actions
     assert "Priya" in actions
+
+
+def test_who_said_what_has_one_line_per_person():
+    reply = (
+        "## Who said what\n"
+        "- Raja: opened the sync.\n"
+        "- Priya: asked about pricing.\n"
+        "- Raja: assigned the payment bug.\n"
+        "- Priya\n"
+        "- Arjun\n"
+    )
+    md = clean_notes(reply, [], {})
+    section = md.split("## Who said what\n", 1)[1].strip().splitlines()
+    assert section == [
+        "- Raja: opened the sync; assigned the payment bug.",
+        "- Priya: asked about pricing.",
+        "- Arjun",
+    ]
