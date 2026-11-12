@@ -1,0 +1,318 @@
+"""Daemon behaviour over the real socket, with in-memory backends from tests/fakes.py."""
+
+import asyncio
+import contextlib
+import json
+import os
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+
+import pytest
+
+from meetscribe import ipc
+from meetscribe.config import Config
+from meetscribe.daemon import Backends, Daemon
+from tests.fakes import make_backends, voice
+
+
+def run(coro):
+    return asyncio.run(asyncio.wait_for(coro, 30))
+
+
+def make_cfg(root: Path) -> Config:
+    return Config(me_name="Tester", data_dir=root / "data", runtime_dir=root / "run")
+
+
+async def call(cfg: Config, cmd: str, **args: object) -> ipc.Msg:
+    return await asyncio.to_thread(ipc.request, cfg.socket_path, cmd, **args)
+
+
+async def until(pred: Callable[[], bool], timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.02)
+
+
+async def wait_for_state(cfg: Config, pred: Callable[[dict], bool], timeout: float = 5.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while True:
+        state = (await call(cfg, "status"))["state"]
+        if pred(state):
+            return state
+        if time.monotonic() > deadline:
+            raise AssertionError(f"state never matched; last state: {json.dumps(state)}")
+        await asyncio.sleep(0.02)
+
+
+@contextlib.asynccontextmanager
+async def serving(cfg: Config, load: Callable[[Config], Backends]) -> AsyncIterator[Daemon]:
+    """Run the daemon in this loop and wait until models are loaded and the socket answers."""
+    daemon = Daemon(cfg, load)
+    task = asyncio.create_task(daemon.run())
+    try:
+        # Reads the ready flag directly: there is no IPC call that reports "loaded" on a failed load.
+        await until(lambda: daemon._ready.is_set() and cfg.socket_path.exists())
+        yield daemon
+    finally:
+        if not task.done():
+            daemon.request_shutdown()
+        await asyncio.wait_for(task, 15)
+
+
+def backends_loader(backends: Backends) -> Callable[[Config], Backends]:
+    return lambda _cfg: backends
+
+
+def test_idle_status_and_state_file(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, _world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            state = (await call(cfg, "status"))["state"]
+            assert state["status"] == "idle"
+            assert state["meeting"] is None
+            assert state["busy"] is None
+            assert state["error"] is None
+            assert state["daemon_pid"] == os.getpid()
+            on_disk = json.loads(cfg.state_path.read_text())
+            assert on_disk["version"] == 1 and on_disk["status"] == "idle"
+
+    run(body())
+    assert not cfg.socket_path.exists()
+    assert not cfg.state_path.exists()
+
+
+def test_records_transcribes_and_finishes(tmp_path):
+    cfg = make_cfg(tmp_path)
+    # Calls return in this order: remote, empty (me), remote, remote again.
+    backends, world = make_backends(tmp_path / "meetings", texts=["hello there", "", "general kenobi"])
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start", title="Standup"))["meeting_id"]
+            rec = world.recorders[0]
+            rec.emit("others", voice(1))
+            rec.emit("me", voice(0))
+            rec.emit("others", voice(2))
+            rec.emit("others", voice(1))
+            state = await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 3)
+            assert state["status"] == "recording"
+            assert [line["speaker"] for line in state["last_lines"]] == ["Speaker 1", "Speaker 2", "Speaker 1"]
+            assert {s["id"] for s in state["meeting"]["speakers"]} == {"me", "s1", "s2"}
+            # Empty text is dropped before embedding, so only the three remote chunks were embedded.
+            assert world.embedder.calls == 3
+
+            await call(cfg, "stop")
+            state = await wait_for_state(cfg, lambda s: s["status"] == "idle")
+            assert state["last_meeting"]["id"] == mid
+            assert state["last_meeting"]["notes_path"].endswith("notes.md")
+            assert Path(state["last_meeting"]["notes_path"]).exists()
+            assert state["notes"]["kind"] == "final"
+            assert world.summarizer.final_calls == [3]
+
+        meta = world.store.dirs[mid].meta()
+        assert meta.status == "done"
+        assert meta.ended_at is not None
+        assert meta.error is None
+        assert {s.id: s.name for s in meta.speakers.values()} == {"me": "Tester", "s1": "Speaker 1", "s2": "Speaker 2"}
+        assert [seg.text for seg in world.store.dirs[mid].segments()] == ["hello there", "general kenobi", "hello there"]
+
+    run(body())
+
+
+def test_bad_requests_get_clear_errors(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            with pytest.raises(ipc.IpcError, match="not recording"):
+                await call(cfg, "stop")
+            with pytest.raises(ipc.IpcError, match="unknown command: fly"):
+                await call(cfg, "fly")
+            with pytest.raises(ipc.IpcError, match="no such meeting: nope"):
+                await call(cfg, "summarize", meeting_id="nope")
+
+            await call(cfg, "start")
+            with pytest.raises(ipc.IpcError, match="already recording"):
+                await call(cfg, "start")
+            with pytest.raises(ipc.IpcError, match="no such speaker: s9"):
+                await call(cfg, "rename_speaker", speaker_id="s9", name="Nobody")
+            await call(cfg, "stop")
+            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+
+    run(body())
+
+
+def test_capture_failing_to_start_is_reported(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings", fail_start=True)
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            with pytest.raises(ipc.IpcError, match="could not start capture: no audio device"):
+                await call(cfg, "start")
+            state = (await call(cfg, "status"))["state"]
+            assert state["status"] == "error"
+            assert state["meeting"] is None
+            assert state["error"] == "capture failed: no audio device"
+
+        (meta,) = [md.meta() for md in world.store.dirs.values()]
+        assert meta.status == "failed"
+        assert meta.error == "no audio device"
+
+    run(body())
+
+
+def test_capture_error_mid_meeting_fails_the_meeting(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start"))["meeting_id"]
+            world.recorders[0].fail("ffmpeg exited with status 1")
+            # The watchdog checks once a second, so allow a few ticks.
+            state = await wait_for_state(cfg, lambda s: s["status"] == "error", timeout=8)
+            assert state["error"] == "capture: ffmpeg exited with status 1"
+            assert world.recorders[0].stopped
+        assert world.store.dirs[mid].meta().status == "failed"
+
+    run(body())
+
+
+def test_replay_finishes_by_itself(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    fixture = tmp_path / "fixture"
+    fixture.mkdir()
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start", replay=str(fixture), realtime=False))["meeting_id"]
+            rec = world.recorders[0]
+            assert rec.replay_dir == fixture
+            assert rec.realtime is False
+            rec.emit("others", voice(1))
+            rec.finish_replay()
+            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+        assert world.store.dirs[mid].meta().status == "done"
+        assert len(world.store.dirs[mid].segments()) == 1
+
+    run(body())
+
+
+def test_subscribers_receive_events_in_order(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    events: list[dict] = []
+
+    def collect() -> None:
+        for msg in ipc.stream(cfg.socket_path, "subscribe"):
+            events.append(msg)
+            if msg.get("event") == "meeting_done":
+                return
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            collector = asyncio.create_task(asyncio.to_thread(collect))
+            await until(lambda: len(events) >= 1)
+            mid = (await call(cfg, "start"))["meeting_id"]
+            world.recorders[0].emit("others", voice(1))
+            await until(lambda: any(e["event"] == "segment" for e in events))
+            await call(cfg, "stop")
+            await asyncio.wait_for(collector, 10)
+
+    run(body())
+    kinds = [e["event"] for e in events]
+    assert kinds[0] == "state"
+    assert kinds.index("segment") < kinds.index("notes") < kinds.index("meeting_done")
+    segment = next(e["data"] for e in events if e["event"] == "segment")
+    assert segment["speaker"] == "Speaker 1"
+    assert segment["meeting_id"] == "m001"
+    done = events[-1]["data"]
+    assert done["meeting_id"] == "m001"
+    assert done["notes_path"].endswith("notes.md")
+
+
+def test_mark_summarize_and_remembered_voice(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings", texts=["we ship friday"])
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid1 = (await call(cfg, "start", title="Planning"))["meeting_id"]
+            world.recorders[0].emit("others", voice(2, n=16000))  # one second of remote audio
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
+
+            reply = await call(cfg, "mark", note="decision")
+            assert reply["t"] == pytest.approx(1.0)
+
+            await call(cfg, "summarize")  # recording, so this is a live pass
+            await until(lambda: world.summarizer.live_calls == [1])
+
+            renamed = await call(cfg, "rename_speaker", speaker_id="s1", name="Priya", remember=True, meeting_id=mid1)
+            assert renamed["speaker"]["name"] == "Priya"
+            await call(cfg, "stop")
+            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+
+            # The same voice in the next meeting comes back already named.
+            await call(cfg, "start")
+            world.recorders[1].emit("others", voice(2))
+            state = await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
+            assert {"id": "s1", "name": "Priya", "track": "others"} in state["meeting"]["speakers"]
+            await call(cfg, "stop")
+            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+
+            # Renaming a finished meeting goes straight to its files.
+            await call(cfg, "rename_speaker", meeting_id=mid1, speaker_id="s1", name="Priya K")
+            await call(cfg, "summarize", meeting_id=mid1, kind="final")
+            await until(lambda: world.summarizer.final_calls == [1, 1])
+
+        meta = world.store.dirs[mid1].meta()
+        assert meta.speakers["s1"].name == "Priya K"
+        assert [m.note for m in meta.marks] == ["decision"]
+        assert meta.marks[0].t == pytest.approx(1.0)
+
+    run(body())
+
+
+def test_shutdown_finishes_the_recording_and_cleans_up(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as _daemon:
+            mid = (await call(cfg, "start"))["meeting_id"]
+            world.recorders[0].emit("others", voice(1))
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
+            await call(cfg, "shutdown")
+            # serving() waits for run() to return, which only happens after the finish completes.
+        return mid
+
+    mid = run(body())
+    assert world.store.dirs[mid].meta().status == "done"
+    assert len(world.store.dirs[mid].segments()) == 1
+    assert not cfg.socket_path.exists()
+    assert not cfg.state_path.exists()
+
+
+def test_models_failing_to_load_is_reported(tmp_path):
+    cfg = make_cfg(tmp_path)
+
+    def broken(_cfg: Config) -> Backends:
+        raise RuntimeError("no CUDA device")
+
+    async def body():
+        async with serving(cfg, broken):
+            state = (await call(cfg, "status"))["state"]
+            assert state["status"] == "error"
+            assert state["error"] == "loading models failed: no CUDA device"
+            with pytest.raises(ipc.IpcError, match="models not loaded: no CUDA device"):
+                await call(cfg, "start")
+
+    run(body())

@@ -1,0 +1,755 @@
+"""The meetscribe daemon: recording, transcription, speakers and notes behind one IPC socket.
+
+Threading model: all state lives on the asyncio loop. Capture reader threads hand audio over with
+call_soon_threadsafe. Blocking work (STT, embedding, the LLM, slow file writes) runs in worker
+threads. One transcription worker per meeting and one LLM lock keep that work sequential.
+
+Backends are injected through `Backends`, so the whole daemon runs against fakes in tests.
+`load_backends` is the only place that imports the real pipeline modules.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import os
+import signal
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Protocol
+
+import numpy as np
+
+from meetscribe import ipc
+from meetscribe.config import Config
+from meetscribe.ipc import CommandError, Connection, Msg
+from meetscribe.models import TRACKS, Mark, MeetingMeta, Notes, NotesKind, Segment, Speaker, Track
+
+if TYPE_CHECKING:
+    from meetscribe.segmenter import SpeechChunk
+    from meetscribe.stt import SttResult
+
+log = logging.getLogger("meetscribe.daemon")
+
+Handler = Callable[[Msg, Connection], Awaitable[Msg | None]]
+
+
+class RecorderLike(Protocol):
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def wait_done(self, timeout: float | None = None) -> bool: ...
+    @property
+    def levels(self) -> dict[Track, float]: ...
+    @property
+    def error(self) -> str | None: ...
+
+
+class SegmenterLike(Protocol):
+    def feed(self, samples: np.ndarray) -> list[SpeechChunk]: ...
+    def flush(self) -> list[SpeechChunk]: ...
+
+
+class TranscriberLike(Protocol):
+    def transcribe(self, samples: np.ndarray) -> SttResult: ...
+
+
+class EmbedderLike(Protocol):
+    def embed(self, samples: np.ndarray) -> np.ndarray | None: ...
+
+
+class TrackerLike(Protocol):
+    def assign(self, track: Track, emb: np.ndarray | None) -> str: ...
+    @property
+    def speakers(self) -> dict[str, Speaker]: ...
+    def rename(self, speaker_id: str, name: str, remember: bool) -> Speaker: ...
+
+
+class SummarizerLike(Protocol):
+    def live(self, segments: list[Segment], speakers: dict[str, Speaker], previous: Notes | None) -> Notes: ...
+    def final(self, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str) -> Notes: ...
+
+
+class MeetingDirLike(Protocol):
+    path: Path
+    id: str
+
+    def meta(self) -> MeetingMeta: ...
+    def save_meta(self, meta: MeetingMeta) -> None: ...
+    def audio_dir(self) -> Path: ...
+    def append_segment(self, seg: Segment) -> None: ...
+    def segments(self) -> list[Segment]: ...
+    def write_notes(self, notes: Notes) -> Path: ...
+    def read_notes(self, kind: NotesKind) -> Notes | None: ...
+    def rename_speaker(self, speaker_id: str, name: str) -> None: ...
+
+
+class StoreLike(Protocol):
+    def create_meeting(self, title: str | None, started_at: float, me_name: str) -> MeetingDirLike: ...
+    def open(self, meeting_id: str) -> MeetingDirLike: ...  # KeyError when missing
+    def latest(self) -> MeetingDirLike | None: ...
+
+
+RecorderFactory = Callable[[Path, Callable[[Track, np.ndarray, int], None], Path | None, bool], RecorderLike]
+
+
+@dataclass
+class Backends:
+    new_recorder: RecorderFactory
+    new_segmenter: Callable[[Track], SegmenterLike]
+    transcriber: TranscriberLike
+    embedder: EmbedderLike
+    new_tracker: Callable[[dict[str, Speaker] | None], TrackerLike]
+    summarizer: SummarizerLike
+    store: StoreLike
+    close: Callable[[], None] = lambda: None
+
+
+@dataclass(eq=False)
+class _Active:
+    """The meeting being recorded, or finalized after stop."""
+
+    md: MeetingDirLike
+    meta: MeetingMeta
+    recorder: RecorderLike
+    segmenters: dict[Track, SegmenterLike]
+    tracker: TrackerLike
+    chunks: asyncio.Queue[SpeechChunk | None]
+    stop_event: asyncio.Event
+    segments: list[Segment] = field(default_factory=list)
+    recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=4))
+    fed: dict[Track, float] = field(default_factory=lambda: {t: 0.0 for t in TRACKS})  # audio seconds per track
+    live_seen: int = 0
+    error: str | None = None
+    stopping: bool = False
+    finish: asyncio.Task | None = None
+    worker: asyncio.Task | None = None
+    live: asyncio.Task | None = None
+
+
+class Daemon:
+    def __init__(self, cfg: Config, load: Callable[[Config], Backends]) -> None:
+        self.cfg = cfg
+        self._load = load
+        self._backends: Backends | None = None
+        self._load_error: str | None = None
+        self._active: _Active | None = None
+        self._error: str | None = None
+        self._busy: list[str] = []
+        self._notes: tuple[str, Notes] | None = None
+        self._last_meeting: dict[str, Any] | None = None
+        self._subs: set[asyncio.Queue[Msg]] = set()
+        self._jobs: set[asyncio.Task] = set()
+        self._llm_lock = asyncio.Lock()
+        self._ready = asyncio.Event()
+        self._shutdown = asyncio.Event()
+        self._shutting_down = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._commands: dict[str, Handler] = {
+            "status": self._cmd_status,
+            "start": self._cmd_start,
+            "stop": self._cmd_stop,
+            "toggle": self._cmd_toggle,
+            "mark": self._cmd_mark,
+            "summarize": self._cmd_summarize,
+            "rename_speaker": self._cmd_rename_speaker,
+            "subscribe": self._cmd_subscribe,
+            "shutdown": self._cmd_shutdown,
+        }
+
+    # ---- lifecycle -------------------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Serve until shutdown. Removes the socket and state file on the way out."""
+        self._loop = asyncio.get_running_loop()
+        server = await ipc.serve(self.cfg.socket_path, self._handle)
+        ticker = asyncio.create_task(self._tick_loop())
+        try:
+            self._publish()
+            try:
+                with self._busy_as("loading models"):
+                    self._backends = await asyncio.to_thread(self._load, self.cfg)
+                self._restore_last_meeting()
+            except Exception as e:
+                log.exception("loading models failed")
+                self._load_error = str(e) or type(e).__name__
+                self._error = f"loading models failed: {self._load_error}"
+            self._ready.set()
+            self._publish()
+            await self._shutdown.wait()
+        finally:
+            server.close()
+            ticker.cancel()
+            await asyncio.gather(*list(self._jobs), return_exceptions=True)
+            if self._backends is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self._backends.close)
+            self.cfg.socket_path.unlink(missing_ok=True)
+            self.cfg.state_path.unlink(missing_ok=True)
+
+    def request_shutdown(self) -> None:
+        """Finish any recording, then let run() return. Safe to call more than once."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        self._spawn(self._shutdown_now())
+
+    async def _shutdown_now(self) -> None:
+        try:
+            if self._active is not None:
+                await self._begin_finish(self._active)
+        finally:
+            self._shutdown.set()
+
+    async def _handle(self, req: Msg, conn: Connection) -> Msg | None:
+        handler = self._commands.get(req["cmd"])
+        if handler is None:
+            raise CommandError(f"unknown command: {req['cmd']}")
+        return await handler(req, conn)
+
+    async def _tick_loop(self) -> None:
+        """Once a second: publish state (level meters, elapsed time) and fail the meeting on capture errors."""
+        while True:
+            await asyncio.sleep(1.0)
+            active = self._active
+            if active is None:
+                continue
+            if not active.stopping and active.error is None and active.recorder.error:
+                active.error = f"capture: {active.recorder.error}"
+                self._begin_finish(active)
+            self._publish()
+
+    # ---- commands --------------------------------------------------------------------------
+
+    async def _cmd_status(self, req: Msg, conn: Connection) -> Msg:
+        return {"state": self._state()}
+
+    async def _cmd_start(self, req: Msg, conn: Connection) -> Msg:
+        await self._ready.wait()
+        backends = self._require()
+        if self._active is not None:
+            raise CommandError("still finalizing the previous meeting" if self._active.stopping else "already recording")
+        replay = _opt_str(req.get("replay"))
+        realtime = req.get("realtime") is not False
+
+        md = backends.store.create_meeting(_opt_str(req.get("title")), time.time(), self.cfg.me_name)
+        meta = md.meta()
+        meta.stt_model = Path(self.cfg.stt.model).name
+        meta.llm_model = Path(self.cfg.llm.model).stem
+        md.save_meta(meta)
+        recorder = backends.new_recorder(md.audio_dir(), self._on_audio, Path(replay) if replay else None, realtime)
+        active = _Active(
+            md=md,
+            meta=meta,
+            recorder=recorder,
+            segmenters={t: backends.new_segmenter(t) for t in TRACKS},
+            tracker=backends.new_tracker(None),
+            chunks=asyncio.Queue(),
+            stop_event=asyncio.Event(),
+        )
+        # Publish the meeting before capture starts, so the first audio callback is not dropped.
+        self._active = active
+        try:
+            recorder.start()
+        except Exception as e:
+            with contextlib.suppress(Exception):
+                recorder.stop()
+            self._active = None
+            meta.status = "failed"
+            meta.ended_at = time.time()
+            meta.error = str(e)
+            md.save_meta(meta)
+            self._error = f"capture failed: {e}"
+            self._publish()
+            raise CommandError(f"could not start capture: {e}") from None
+
+        self._error = None
+        active.worker = self._spawn(self._transcribe_loop(active))
+        active.live = self._spawn(self._live_loop(active))
+        if replay:
+            self._spawn(self._watch_replay(active))
+        self._publish()
+        return {"meeting_id": meta.id}
+
+    async def _cmd_stop(self, req: Msg, conn: Connection) -> Msg:
+        active = self._active
+        if active is None:
+            raise CommandError("not recording")
+        self._begin_finish(active)
+        return {"meeting_id": active.meta.id}
+
+    async def _cmd_toggle(self, req: Msg, conn: Connection) -> Msg:
+        if self._active is not None and not self._active.stopping:
+            return {**await self._cmd_stop(req, conn), "recording": False}
+        return {**await self._cmd_start(req, conn), "recording": True}
+
+    async def _cmd_mark(self, req: Msg, conn: Connection) -> Msg:
+        active = self._active
+        if active is None or active.stopping:
+            raise CommandError("not recording")
+        t = self._elapsed(active)
+        active.meta.marks.append(Mark(t=t, note=str(req.get("note") or "")))
+        active.md.save_meta(active.meta)
+        self._publish()
+        return {"t": t}
+
+    async def _cmd_summarize(self, req: Msg, conn: Connection) -> Msg:
+        await self._ready.wait()
+        self._require()
+        md, active = self._resolve(_opt_str(req.get("meeting_id")))
+        kind = req.get("kind") or ("live" if active is not None else "final")
+        if kind not in ("live", "final"):
+            raise CommandError(f"kind must be live or final, not {kind!r}")
+        self._spawn(self._summarize_job(md, active, kind))
+        return {"queued": True}
+
+    async def _cmd_rename_speaker(self, req: Msg, conn: Connection) -> Msg:
+        await self._ready.wait()
+        self._require()
+        speaker_id = _req_str(req, "speaker_id")
+        name = _req_str(req, "name")
+        remember = req.get("remember") is True
+        md, active = self._resolve(_opt_str(req.get("meeting_id")))
+
+        if active is not None:
+            try:
+                speaker = active.tracker.rename(speaker_id, name, remember)
+            except KeyError:
+                raise CommandError(f"no such speaker: {speaker_id}") from None
+            # Keep the disk meta and the in-memory meta in step before the store rewrites notes.
+            active.meta.speakers = dict(active.tracker.speakers)
+            active.md.save_meta(active.meta)
+            active.md.rename_speaker(speaker_id, name)
+        else:
+            if remember:
+                raise CommandError("remember needs the meeting to be recording")
+            if speaker_id not in md.meta().speakers:
+                raise CommandError(f"no such speaker: {speaker_id}")
+            md.rename_speaker(speaker_id, name)
+            speaker = md.meta().speakers[speaker_id]
+        self._publish()
+        return {"speaker": speaker.to_dict()}
+
+    async def _cmd_subscribe(self, req: Msg, conn: Connection) -> None:
+        """Stream events until the client leaves. Writes its own lines, so it returns None."""
+        queue: asyncio.Queue[Msg] = asyncio.Queue()
+        self._subs.add(queue)
+        gone = asyncio.ensure_future(_client_gone(conn))
+        getter: asyncio.Future[Msg] | None = None
+        try:
+            await conn.send({"event": "state", "data": self._state()})
+            while True:
+                getter = asyncio.ensure_future(queue.get())
+                await asyncio.wait({getter, gone}, return_when=asyncio.FIRST_COMPLETED)
+                if not getter.done():
+                    return None
+                await conn.send(getter.result())
+        except OSError:
+            return None
+        finally:
+            self._subs.discard(queue)
+            gone.cancel()
+            if getter is not None:
+                getter.cancel()
+
+    async def _cmd_shutdown(self, req: Msg, conn: Connection) -> Msg:
+        self.request_shutdown()
+        return {}
+
+    # ---- meeting pipeline ------------------------------------------------------------------
+
+    def _on_audio(self, track: Track, samples: np.ndarray, _offset: int) -> None:
+        """Called from capture reader threads."""
+        loop = self._loop
+        if loop is None:
+            return
+        with contextlib.suppress(RuntimeError):  # loop already closed during shutdown
+            loop.call_soon_threadsafe(self._feed, track, samples)
+
+    def _feed(self, track: Track, samples: np.ndarray) -> None:
+        active = self._active
+        if active is None:
+            return
+        active.fed[track] += len(samples) / self.cfg.audio.sample_rate
+        for chunk in active.segmenters[track].feed(samples):
+            active.chunks.put_nowait(chunk)
+
+    async def _transcribe_loop(self, active: _Active) -> None:
+        while True:
+            chunk = await active.chunks.get()
+            if chunk is None:
+                return
+            try:
+                await self._handle_chunk(active, chunk)
+            except Exception as e:
+                log.exception("transcribing %s at %.1fs failed", chunk.track, chunk.t0)
+                self._error = f"transcription failed: {e}"
+                self._publish()
+
+    async def _handle_chunk(self, active: _Active, chunk: SpeechChunk) -> None:
+        backends = self._require()
+        with self._busy_as("transcribing"):
+            result = await asyncio.to_thread(backends.transcriber.transcribe, chunk.samples)
+            text = result.text.strip()
+            if not text:
+                return
+            emb = None
+            if chunk.track == "others":  # only remote voices need a speaker embedding
+                emb = await asyncio.to_thread(backends.embedder.embed, chunk.samples)
+        speaker_id = active.tracker.assign(chunk.track, emb)
+        speaker = active.tracker.speakers[speaker_id]
+        seg = Segment(
+            id=len(active.segments) + 1,
+            t0=chunk.t0,
+            t1=chunk.t1,
+            track=chunk.track,
+            speaker_id=speaker_id,
+            text=text,
+            lang=result.lang,
+        )
+        active.md.append_segment(seg)
+        active.segments.append(seg)
+        active.recent.append({"t": seg.t0, "speaker": speaker.name, "text": text})
+        self._emit("segment", {**seg.to_dict(), "meeting_id": active.meta.id, "speaker": speaker.name})
+        self._publish()
+
+    async def _live_loop(self, active: _Active) -> None:
+        """Every live_interval_s, refresh the live notes if new speech arrived since the last pass."""
+        interval = self.cfg.notes.live_interval_s
+        while True:
+            try:
+                await asyncio.wait_for(active.stop_event.wait(), interval)
+                return
+            except TimeoutError:
+                pass
+            if len(active.segments) == active.live_seen:
+                continue
+            active.live_seen = len(active.segments)
+            try:
+                await self._make_notes(active.md, active, "live")
+            except Exception as e:
+                log.exception("live notes failed")
+                self._error = f"live notes failed: {e}"
+                self._publish()
+
+    async def _watch_replay(self, active: _Active) -> None:
+        """A replay ends by itself once all of its audio was fed; finish the meeting then."""
+        while True:
+            done = await asyncio.to_thread(active.recorder.wait_done, 0.5)
+            if done or active.stopping:
+                break
+        if done and not active.stopping:
+            self._begin_finish(active)
+
+    def _begin_finish(self, active: _Active) -> asyncio.Task:
+        """Start finalizing a meeting once. Returns the same task on repeat calls."""
+        if active.finish is None:
+            active.stopping = True
+            active.stop_event.set()
+            active.finish = self._spawn(self._finish(active))
+            self._publish()
+        return active.finish
+
+    async def _finish(self, active: _Active) -> None:
+        md, meta = active.md, active.meta
+        try:
+            try:
+                await asyncio.to_thread(active.recorder.stop)
+            except Exception as e:
+                active.error = active.error or f"capture stop failed: {e}"
+            active.error = active.error or active.recorder.error
+            # Feeds scheduled before the recorder joined its threads run before this point,
+            # so flushing and the sentinel below see every chunk.
+            for segmenter in active.segmenters.values():
+                for chunk in segmenter.flush():
+                    active.chunks.put_nowait(chunk)
+            active.chunks.put_nowait(None)
+            if active.worker is not None:
+                await active.worker
+            if active.live is not None:
+                await active.live
+
+            meta.ended_at = time.time()
+            meta.speakers = dict(active.tracker.speakers)
+            meta.status = "failed" if active.error else "done"
+            meta.error = active.error
+            md.save_meta(meta)
+
+            notes_path: str | None = None
+            try:
+                _, path = await self._make_notes(md, active, "final")
+                notes_path = str(path)
+            except Exception as e:
+                log.exception("final notes failed for %s", meta.id)
+                self._error = f"final notes failed: {e}"
+                meta.error = meta.error or f"final notes failed: {e}"
+                md.save_meta(meta)
+            self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
+            self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
+            if active.error:
+                self._error = active.error
+        except Exception as e:
+            log.exception("finishing meeting %s failed", meta.id)
+            self._error = f"finishing meeting failed: {e}"
+        finally:
+            if self._active is active:
+                self._active = None
+            self._publish()
+
+    async def _summarize_job(self, md: MeetingDirLike, active: _Active | None, kind: NotesKind) -> None:
+        try:
+            await self._make_notes(md, active, kind)
+        except Exception as e:
+            log.exception("%s notes failed", kind)
+            self._error = f"{kind} notes failed: {e}"
+            self._publish()
+
+    async def _make_notes(self, md: MeetingDirLike, active: _Active | None, kind: NotesKind) -> tuple[Notes, Path]:
+        """Generate, store and announce notes. One LLM call at a time."""
+        summarizer = self._require().summarizer
+        if active is not None:
+            mid = active.meta.id
+            segments = list(active.segments)
+            speakers = dict(active.tracker.speakers)
+            marks = list(active.meta.marks)
+            title = active.meta.title
+        else:
+            meta, segments = await asyncio.to_thread(lambda: (md.meta(), md.segments()))
+            mid, speakers, marks, title = meta.id, dict(meta.speakers), list(meta.marks), meta.title
+        previous: Notes | None = None
+        if kind == "live":
+            previous = await asyncio.to_thread(md.read_notes, "live")
+
+        async with self._llm_lock:
+            with self._busy_as("writing notes"):
+                if kind == "live":
+                    notes = await asyncio.to_thread(summarizer.live, segments, speakers, previous)
+                else:
+                    notes = await asyncio.to_thread(summarizer.final, segments, speakers, marks, title)
+                path = await asyncio.to_thread(md.write_notes, notes)
+        self._set_notes(mid, notes)
+        self._emit("notes", {**notes.to_dict(), "meeting_id": mid})
+        return notes, path
+
+    # ---- helpers ---------------------------------------------------------------------------
+
+    def _require(self) -> Backends:
+        if self._backends is None:
+            raise CommandError(f"models not loaded: {self._load_error or 'still loading'}")
+        return self._backends
+
+    def _resolve(self, meeting_id: str | None) -> tuple[MeetingDirLike, _Active | None]:
+        """Map an optional meeting id to its directory. None means the recording, else the latest."""
+        backends = self._require()
+        active = self._active
+        if meeting_id is None:
+            if active is not None:
+                return active.md, active
+            md = backends.store.latest()
+            if md is None:
+                raise CommandError("no meetings yet")
+            return md, None
+        if active is not None and active.meta.id == meeting_id:
+            return active.md, active
+        try:
+            return backends.store.open(meeting_id), None
+        except KeyError:
+            raise CommandError(f"no such meeting: {meeting_id}") from None
+
+    def _elapsed(self, active: _Active) -> float:
+        """Audio seconds recorded so far. Correct for replays fed faster than real time."""
+        return max(active.fed.values(), default=0.0)
+
+    def _restore_last_meeting(self) -> None:
+        backends = self._require()
+        try:
+            md = backends.store.latest()
+            if md is None:
+                return
+            meta = md.meta()
+            notes_file = md.path / "notes.md"
+            self._last_meeting = {
+                "id": meta.id,
+                "title": meta.title,
+                "notes_path": str(notes_file) if notes_file.exists() else None,
+            }
+            final = md.read_notes("final")
+            if final is not None:
+                self._notes = (meta.id, final)
+        except Exception:
+            log.exception("could not read the last meeting")
+
+    def _set_notes(self, meeting_id: str, notes: Notes) -> None:
+        self._notes = (meeting_id, notes)
+        self._publish()
+
+    @contextlib.contextmanager
+    def _busy_as(self, label: str) -> Iterator[None]:
+        self._busy.append(label)
+        self._publish()
+        try:
+            yield
+        finally:
+            self._busy.remove(label)
+            self._publish()
+
+    def _spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._jobs.add(task)
+        task.add_done_callback(self._job_done)
+        return task
+
+    def _job_done(self, task: asyncio.Task) -> None:
+        self._jobs.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            log.error("background job failed", exc_info=task.exception())
+
+    def _emit(self, event: str, data: Msg) -> None:
+        for queue in self._subs:
+            queue.put_nowait({"event": event, "data": data})
+
+    def _publish(self) -> None:
+        """Write state.json atomically and tell subscribers."""
+        state = self._state()
+        _write_state_file(self.cfg.state_path, state)
+        self._emit("state", state)
+
+    def _state(self) -> Msg:
+        active = self._active
+        if active is not None:
+            status = "finalizing" if active.stopping else "recording"
+            meeting: Msg | None = {
+                "id": active.meta.id,
+                "title": active.meta.title,
+                "started_at": active.meta.started_at,
+                "elapsed_s": round(self._elapsed(active), 1),
+                "segments": len(active.segments),
+                "marks": len(active.meta.marks),
+                "speakers": [{"id": s.id, "name": s.name, "track": s.track} for s in active.tracker.speakers.values()],
+            }
+            levels = active.recorder.levels
+            last_lines = list(active.recent)
+        else:
+            status = "error" if self._error else "idle"
+            meeting = None
+            levels = {}
+            last_lines = []
+        return {
+            "version": 1,
+            "daemon_pid": os.getpid(),
+            "updated_at": time.time(),
+            "status": status,
+            "meeting": meeting,
+            "levels": {t: round(float(levels.get(t, 0.0)), 3) for t in TRACKS},
+            "last_lines": last_lines,
+            "notes": self._notes_state(active),
+            "last_meeting": self._last_meeting,
+            "busy": self._busy[-1] if self._busy else None,
+            "error": self._error,
+        }
+
+    def _notes_state(self, active: _Active | None) -> Msg | None:
+        if self._notes is None:
+            return None
+        meeting_id, notes = self._notes
+        if active is not None and meeting_id != active.meta.id:
+            return None
+        return {"meeting_id": meeting_id, "kind": notes.kind, "tldr": notes.tldr, "updated_at": notes.generated_at}
+
+
+async def _client_gone(conn: Connection) -> None:
+    with contextlib.suppress(OSError):
+        await conn.disconnected()
+
+
+def _opt_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _req_str(req: Msg, key: str) -> str:
+    value = req.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise CommandError(f"{key} is required")
+    return value.strip()
+
+
+def _write_state_file(path: Path, state: Msg) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(state))
+        os.replace(tmp, path)
+    except OSError:
+        log.exception("could not write %s", path)
+
+
+class _LlmSummarizer:
+    """Adapts the llm and summarize modules to SummarizerLike. Imports are local to keep load lazy."""
+
+    def __init__(self, cfg: Config) -> None:
+        from meetscribe import llm, summarize
+
+        self._cfg = cfg
+        self._summarize = summarize
+        self._server = llm.LlamaServer(cfg.llm, cfg.log_path)
+
+    def _chat(self, messages: list[dict], think: bool) -> str:
+        self._server.ensure_running()
+        return self._server.chat(messages, think)
+
+    def live(self, segments: list[Segment], speakers: dict[str, Speaker], previous: Notes | None) -> Notes:
+        return self._summarize.live_notes(
+            self._chat, segments, speakers, previous, think=self._cfg.notes.live_think
+        )
+
+    def final(self, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str) -> Notes:
+        return self._summarize.final_notes(
+            self._chat, segments, speakers, marks, title, think=self._cfg.notes.final_think
+        )
+
+    def close(self) -> None:
+        self._server.stop()
+
+
+def load_backends(cfg: Config) -> Backends:
+    """Build the real pipeline. Runs in a worker thread at daemon start (Whisper and the embedder load here)."""
+    from meetscribe import capture, segmenter, speakers
+    from meetscribe import stt
+    from meetscribe import store as store_mod
+
+    transcriber = stt.Transcriber(cfg.stt)
+    transcriber.warmup()
+    voicebook = speakers.VoiceBook(cfg.voicebook_path)
+    summarizer = _LlmSummarizer(cfg)
+    return Backends(
+        new_recorder=lambda out_dir, on_audio, replay_dir, realtime: capture.Recorder(
+            cfg, out_dir, on_audio, replay_dir, realtime
+        ),
+        new_segmenter=lambda track: segmenter.Segmenter(cfg.vad, track),
+        transcriber=transcriber,
+        embedder=speakers.Embedder(cfg.speakers),
+        new_tracker=lambda existing: speakers.SpeakerTracker(cfg.speakers, cfg.me_name, voicebook, existing),
+        summarizer=summarizer,
+        store=store_mod.Store(cfg),
+        close=summarizer.close,
+    )
+
+
+async def _serve(cfg: Config, load: Callable[[Config], Backends]) -> None:
+    daemon = Daemon(cfg, load)
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, daemon.request_shutdown)
+    await daemon.run()
+
+
+def run_daemon(cfg: Config, load: Callable[[Config], Backends] = load_backends) -> None:
+    """Run the daemon in this process until shutdown or a signal. Any recording is finalized first."""
+    asyncio.run(_serve(cfg, load))
