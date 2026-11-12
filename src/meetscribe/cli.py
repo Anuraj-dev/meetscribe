@@ -78,8 +78,9 @@ def _autostart(cfg: Config) -> None:
     """Launch a detached daemon, logging to daemon.log, and wait until its socket answers."""
     cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, "-m", "meetscribe", "daemon", "--foreground"]
-    with open(cfg.log_path, "ab") as log:
-        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    if not _start_unit(cfg, argv):
+        with open(cfg.log_path, "ab") as log:
+            subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     deadline = time.monotonic() + AUTOSTART_TIMEOUT_S
     while True:
         if cfg.socket_path.exists() and _query(cfg, "status") is not None:
@@ -87,6 +88,28 @@ def _autostart(cfg: Config) -> None:
         if time.monotonic() > deadline:
             raise ipc.DaemonUnavailable(f"daemon did not start within {AUTOSTART_TIMEOUT_S:.0f}s; see {cfg.log_path}")
         time.sleep(0.2)
+
+
+DAEMON_UNIT = "meetscribe-daemon"
+
+
+def _start_unit(cfg: Config, argv: list[str]) -> bool:
+    """Run the daemon as its own systemd user unit. A new session is not enough: the daemon
+    would stay in the caller's cgroup, and systemd kills it when that terminal, agent shell
+    or bar restart goes away. False when systemd is not available; then the caller spawns."""
+    if shutil.which("systemd-run") is None:
+        return False
+    log = f"append:{cfg.log_path}"
+    run = subprocess.run(
+        ["systemd-run", "--user", "--quiet", "--collect", f"--unit={DAEMON_UNIT}",
+         "-p", f"StandardOutput={log}", "-p", f"StandardError={log}", *argv],
+        capture_output=True,
+    )
+    if run.returncode == 0:
+        return True
+    # Already running (still loading models): wait for its socket instead of starting another.
+    active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", DAEMON_UNIT])
+    return active.returncode == 0
 
 
 def _open_store(cfg: Config) -> Store:
