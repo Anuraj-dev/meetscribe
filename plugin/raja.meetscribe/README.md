@@ -48,9 +48,9 @@ path, otherwise the default `meetscribe` is used.
 ```
 manifest.json          plugin manifest (service + bar-widget)
 Service.qml            state file reader and CLI runner
-widget/Model.js        pure logic: parsing, labels, enabled actions, argv plans
-widget/BarWidget.qml   bar button, tooltip, pulse and spinner
-widget/Panel.qml       KeyboardPanel with transcript, meters, notes and controls
+bar/Model.js        pure logic: parsing, labels, enabled actions, argv plans
+bar/BarWidget.qml   bar button, tooltip, pulse and spinner
+bar/Panel.qml       KeyboardPanel with transcript, meters, notes and controls
 i18n/en.json           strings (plural entries are CLDR objects)
 test/model.test.js     node:test suite for Model.js and the i18n catalog
 ```

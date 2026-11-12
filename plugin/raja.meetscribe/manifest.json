@@ -10,10 +10,9 @@
     "service",
     "bar-widget"
   ],
-  "keepLoaded": true,
   "entryPoints": {
     "service": "Service.qml",
-    "barWidget": "widget/BarWidget.qml"
+    "barWidget": "bar/BarWidget.qml"
   },
   "barWidget": {
     "displayName": "Meetscribe",

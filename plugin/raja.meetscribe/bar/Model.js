@@ -24,11 +24,11 @@ var APP_ID = "meetscribe"
 // Nerd Font codepoints. Recording is drawn as a dot, idle and offline as a mic,
 // finalizing as a spinner glyph (rotated by the QML), error as a warning sign.
 var GLYPHS = {
-  offline: "",
-  idle: "",
-  recording: "",
-  finalizing: "",
-  error: ""
+  offline: "\uf130",
+  idle: "\uf130",
+  recording: "\uf111",
+  finalizing: "\uf110",
+  error: "\uf071"
 }
 
 var ACTION_LABEL_KEYS = {
@@ -64,13 +64,13 @@ function clampText(value, max) {
   if (typeof value !== "string") return ""
   var limit = finite(max, MAX_TEXT)
   var s = value
-    .replace(/[\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
   if (s.length <= limit) return s
   var cut = s.slice(0, Math.max(0, limit - 1))
   if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1)
-  return cut + "…"
+  return cut + "\u2026"
 }
 
 // Replace %1..%9 with args in one pass. Inserted values are never rescanned, so a

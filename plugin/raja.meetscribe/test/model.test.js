@@ -5,7 +5,7 @@ const assert = require("node:assert/strict")
 const fs = require("node:fs")
 const path = require("node:path")
 
-const Model = require("../widget/Model.js")
+const Model = require("../bar/Model.js")
 
 const ROOT = path.resolve(__dirname, "..")
 const NOW = 1_800_000_000
@@ -415,7 +415,7 @@ test("every translation key the model can return exists in en.json", () => {
 test("every literal t() and tn() key in the QML files exists in en.json", () => {
   const en = JSON.parse(fs.readFileSync(path.join(ROOT, "i18n", "en.json"), "utf8"))
   const files = []
-  for (const dir of [ROOT, path.join(ROOT, "widget")]) {
+  for (const dir of [ROOT, path.join(ROOT, "bar")]) {
     for (const name of fs.readdirSync(dir)) {
       if (name.endsWith(".qml")) files.push(path.join(dir, name))
     }

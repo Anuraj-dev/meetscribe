@@ -92,7 +92,19 @@ BarWidget {
     id: button
     bar: root.bar
     text: root.display.glyph
-    labelText: root.display.labelKey !== "" ? strings.t(root.display.labelKey) : root.display.timer
+    labelText: vertical ? "" : (root.display.labelKey !== "" ? strings.t(root.display.labelKey) : root.display.timer)
+    // BarIconButton keeps a one-icon slot; widen it to hold the label too, with the
+    // same padding the icon gets, so the label never spills over a neighbour.
+    slotSize: labelText === ""
+      ? Style.bar.iconSlot
+      : Math.ceil(Style.bar.iconSlot + labelMetrics.advanceWidth + Style.space(4))
+
+    TextMetrics {
+      id: labelMetrics
+      font.family: button.fontFamily
+      font.pixelSize: button.fontSize
+      text: button.labelText
+    }
     tooltipText: root.tooltipText
     active: root.display.urgent
     useActiveColor: root.display.urgent

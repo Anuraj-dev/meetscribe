@@ -2,7 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
-import "widget/Model.js" as Model
+import "bar/Model.js" as Model
 
 // Reads the meetscribe daemon's state file and runs its CLI for the bar and panel.
 // Reads only: the daemon owns state.json. Writes go through the CLI.
