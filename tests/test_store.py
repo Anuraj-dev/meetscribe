@@ -171,3 +171,15 @@ def test_meeting_meta_from_dict_tolerates_missing_optional_fields():
     meta = MeetingMeta.from_dict({"id": "x", "started_at": 1.0})
     assert meta.status == "done"
     assert meta.speakers == {}
+
+
+def test_replace_segments_keeps_the_live_transcript_once(store):
+    md = store.create_meeting("Sync", _ts(2026, 11, 12, 22, 55), "Raja")
+    md.append_segment(_seg(1, 0.0, "live one"))
+    md.append_segment(_seg(2, 3.0, "live two"))
+    assert md.live_segments() == md.segments()
+
+    md.replace_segments([_seg(1, 0.0, "refined")])
+    md.replace_segments([_seg(1, 0.0, "refined again")])  # a rerun must not overwrite the live copy
+    assert [s.text for s in md.segments()] == ["refined again"]
+    assert [s.text for s in md.live_segments()] == ["live one", "live two"]

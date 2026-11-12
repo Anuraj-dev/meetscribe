@@ -226,6 +226,7 @@ class FakeMeetingDir:
         self.id = meta.id
         self._meta = copy.deepcopy(meta)
         self._segments: list[Segment] = []
+        self._live: list[Segment] | None = None  # set once replace_segments runs
         self._notes: dict[str, Notes] = {}
 
     def meta(self) -> MeetingMeta:
@@ -244,6 +245,14 @@ class FakeMeetingDir:
 
     def segments(self) -> list[Segment]:
         return list(self._segments)
+
+    def live_segments(self) -> list[Segment]:
+        return list(self._live if self._live is not None else self._segments)
+
+    def replace_segments(self, segments: list[Segment]) -> None:
+        if self._live is None:
+            self._live = self._segments
+        self._segments = [copy.deepcopy(s) for s in segments]
 
     def write_notes(self, notes: Notes) -> Path:
         self._notes[notes.kind] = notes

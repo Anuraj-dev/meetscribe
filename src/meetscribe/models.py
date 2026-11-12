@@ -25,13 +25,24 @@ class Segment:
     speaker_id: str
     text: str
     lang: str | None = None
+    # Set by the end-of-meeting English pass: "" means filler, None means not translated yet.
+    text_en: str | None = None
+    untranslated: bool = False  # the English pass failed; text_en is the original text
+
+    @property
+    def english(self) -> str:
+        """What the notes and UIs show: the English text when there is one."""
+        return self.text if self.text_en is None else self.text_en
 
     def to_dict(self) -> dict:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, d: dict) -> Segment:
-        return cls(**{k: d.get(k) for k in ("id", "t0", "t1", "track", "speaker_id", "text", "lang")})
+        return cls(
+            **{k: d.get(k) for k in ("id", "t0", "t1", "track", "speaker_id", "text", "lang", "text_en")},
+            untranslated=bool(d.get("untranslated", False)),
+        )
 
 
 @dataclass

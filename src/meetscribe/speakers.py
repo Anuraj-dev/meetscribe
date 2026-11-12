@@ -224,3 +224,64 @@ class SpeakerTracker:
     def centroid(self, speaker_id: str) -> np.ndarray | None:
         c = self._centroids.get(speaker_id)
         return None if c is None else c.copy()
+
+
+
+def cluster(
+    embs: np.ndarray, weights: np.ndarray, stop: float, min_weight: float = 0.0, n: int | None = None
+) -> np.ndarray:
+    """Offline average-linkage clustering of unit embeddings. Returns a label per row, 0..k-1,
+    label 0 being the cluster with the most total weight (speech seconds).
+
+    1. Merge the two closest clusters (mean pairwise cosine) while that is at least `stop`.
+    2. Clusters weighing less than `min_weight` join their closest cluster: a "voice" heard
+       for a few seconds is almost always noisy embeddings of someone already there.
+    3. With `n` (the known number of voices), merge the closest centroids down to n. Never
+       splits: too few clusters means the embeddings could not tell the voices apart.
+    """
+    m = len(embs)
+    if m == 0:
+        return np.zeros(0, dtype=int)
+    sim = (embs @ embs.T).astype(np.float64)
+    np.fill_diagonal(sim, -np.inf)
+    size = np.ones(m)
+    alive = np.ones(m, dtype=bool)
+    members: list[list[int]] = [[i] for i in range(m)]
+    while alive.sum() > 1:
+        masked = np.where(alive[:, None] & alive[None, :], sim, -np.inf)
+        i, j = np.unravel_index(int(np.argmax(masked)), masked.shape)
+        if masked[i, j] < stop:
+            break
+        # Lance-Williams update for average linkage: the size-weighted mean of both rows.
+        merged = (size[i] * sim[i] + size[j] * sim[j]) / (size[i] + size[j])
+        sim[i], sim[:, i] = merged, merged
+        sim[i, i] = -np.inf
+        alive[j] = False
+        size[i] += size[j]
+        members[i] += members[j]
+        members[j] = []
+    groups = [members[i] for i in np.flatnonzero(alive)]
+
+    def weight(g: list[int]) -> float:
+        return float(weights[g].sum())
+
+    def centroid(g: list[int]) -> np.ndarray:
+        return _unit((embs[g] * weights[g, None]).sum(0))
+
+    def fold(small: list[int]) -> None:
+        c = centroid(small)
+        max((g for g in groups if g is not small), key=lambda g: float(centroid(g) @ c)).extend(small)
+        groups.remove(small)
+
+    while len(groups) > 1 and min(weight(g) for g in groups) < min_weight:
+        fold(min(groups, key=weight))
+    while n is not None and len(groups) > max(1, n):
+        cs = [centroid(g) for g in groups]
+        pairs = [(float(cs[a] @ cs[b]), a, b) for a in range(len(groups)) for b in range(a + 1, len(groups))]
+        _, a, b = max(pairs)
+        groups[a].extend(groups[b])
+        del groups[b]
+    labels = np.empty(m, dtype=int)
+    for k, g in enumerate(sorted(groups, key=lambda g: -weight(g))):
+        labels[g] = k
+    return labels

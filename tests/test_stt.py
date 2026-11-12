@@ -96,3 +96,10 @@ def test_transcribes_fixture_segments_close_to_truth(transcriber):
 def test_silence_transcribes_to_empty_text(transcriber):
     result = transcriber.transcribe(np.zeros(SR, dtype=np.float32))
     assert result.text == ""  # Whisper says " Thank you." here; the filter must drop it
+
+
+def test_pick_language_only_chooses_allowed_languages():
+    from meetscribe.stt import pick_language
+
+    assert pick_language({"ur": 0.6, "hi": 0.3, "en": 0.1}, ["en", "hi"]) == "hi"
+    assert pick_language({"es": 0.9}, ["en", "hi"]) == "en"  # nothing allowed scored: first one

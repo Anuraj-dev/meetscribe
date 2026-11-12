@@ -99,7 +99,11 @@ class SegmentRow(Horizontal):
         self.t0 = float(segment["t0"])
         self.speaker_id = str(segment["speaker_id"])
         self.speaker_name = speaker_name
-        self.text_value = str(segment["text"])
+        original = str(segment["text"])
+        english = segment.get("text_en")
+        self.text_value = original if english is None else str(english)
+        # After the English pass, the original (often Devanagari) stays visible under it.
+        self.original = original if english is not None and english != original else ""
         self._color = color
 
     def compose(self):
@@ -108,10 +112,14 @@ class SegmentRow(Horizontal):
             Text(self.speaker_name, style=f"bold {self._color}", no_wrap=True, overflow="ellipsis"),
             classes="who",
         )
-        yield Static(Text(self.text_value, style=TEXT), classes="body")
+        body = Text(self.text_value or "…", style=TEXT)
+        if self.original:
+            body.append("\n" + self.original, style=DIM)
+        yield Static(body, classes="body")
 
     def matches(self, query: str) -> bool:
-        return not query or query.lower() in self.text_value.lower()
+        q = query.lower()
+        return not q or q in self.text_value.lower() or q in self.original.lower()
 
 
 class TranscriptPane(LinePane):

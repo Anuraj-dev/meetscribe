@@ -94,7 +94,7 @@ def format_transcript(segments: list[Segment], speakers: dict[str, Speaker]) -> 
     """One line per turn: `[hh:mm:ss] Name: text`. Same-speaker segments with small gaps merge."""
     turns: list[_Turn] = []
     for seg in sorted(segments, key=lambda s: s.t0):
-        text = " ".join(seg.text.split())
+        text = " ".join(seg.english.split())
         if not text:
             continue
         if turns and turns[-1].speaker_id == seg.speaker_id and seg.t0 - turns[-1].t1 < TURN_GAP_S:

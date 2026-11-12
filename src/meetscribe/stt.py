@@ -64,6 +64,11 @@ def filter_text(
     return text
 
 
+def pick_language(probs: dict[str, float], allowed: list[str]) -> str:
+    """The most likely allowed language; ties and all-zero go to the first allowed one."""
+    return max(allowed, key=lambda lang: (probs.get(lang, 0.0), -allowed.index(lang)))
+
+
 class Transcriber:
     def __init__(self, cfg: SttConfig):
         # CTranslate2 dlopens cuBLAS/cuDNN by soname. The preload must run before faster_whisper
@@ -78,16 +83,29 @@ class Transcriber:
         """One decode over 1 s of silence so the first real segment is not slow."""
         self.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32))
 
-    def transcribe(self, samples: np.ndarray) -> SttResult:
-        """Transcribes one already-segmented chunk (float32, 16 kHz, mono)."""
+    def language(self, samples: np.ndarray) -> str | None:
+        """The language to decode `samples` in: the configured one, or the most likely of
+        cfg.languages. None lets Whisper detect freely."""
+        cfg = self._cfg
+        if cfg.language != "auto":
+            return cfg.language
+        if not cfg.languages or samples.size == 0:
+            return None
+        _, _, probs = self._model.detect_language(samples)
+        return pick_language(dict(probs), cfg.languages)
+
+    def transcribe(self, samples: np.ndarray, language: str | None = None) -> SttResult:
+        """Transcribes one already-segmented chunk (float32, 16 kHz, mono), in `language`
+        when given, otherwise in the one `language()` picks."""
         cfg = self._cfg
         segments, info = self._model.transcribe(
             samples,
-            language=None if cfg.language == "auto" else cfg.language,
+            language=language or self.language(samples),
             beam_size=cfg.beam_size,
             condition_on_previous_text=False,  # each chunk stands alone
             vad_filter=False,  # the Segmenter already did VAD
             initial_prompt=cfg.initial_prompt or None,
+            hotwords=" ".join(cfg.keyterms) or None,
         )
         segs = list(segments)
         text = " ".join(s.text.strip() for s in segs).strip()

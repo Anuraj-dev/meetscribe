@@ -45,9 +45,16 @@ class SttConfig:
     compute_type: str = "float16"
     # "auto" detects per segment (needed for Hinglish); or force "en" / "hi".
     language: str = "auto"
+    # With "auto", detection only picks among these. Unrestricted detection on short Hinglish
+    # clips returned Urdu, Spanish, Portuguese, Korean... (25 languages in one real meeting).
+    # Empty = any language.
+    languages: list[str] = field(default_factory=lambda: ["en", "hi"])
     beam_size: int = 5
     # Optional decoding prompt, e.g. a line of Romanized Hinglish to bias the script.
     initial_prompt: str = ""
+    # Names, products and jargon said in your meetings. Whisper is biased toward these
+    # spellings, and the English pass keeps them as written.
+    keyterms: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -57,6 +64,8 @@ class SpeakersConfig:
     threshold: float = 0.5  # join an existing in-meeting cluster at or above this cosine
     voicebook_threshold: float = 0.6  # auto-name from a remembered voice at or above this
     min_embed_s: float = 1.0  # shorter chunks only join an existing voice, never create one
+    # Remote voices in a typical meeting, for the end-of-meeting re-clustering. 0 = estimate.
+    expected_others: int = 0
 
 
 @dataclass

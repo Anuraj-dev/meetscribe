@@ -71,7 +71,9 @@ class MeetingDir:
             f.flush()
 
     def segments(self) -> list[Segment]:
-        path = self.path / "transcript.jsonl"
+        return self._read_segments(self.path / "transcript.jsonl")
+
+    def _read_segments(self, path: Path) -> list[Segment]:
         if not path.exists():
             return []
         out: list[Segment] = []
@@ -84,6 +86,19 @@ class MeetingDir:
             except (ValueError, TypeError, AttributeError):
                 continue  # torn or corrupt line, e.g. a crash mid-write
         return out
+
+    def replace_segments(self, segments: list[Segment]) -> None:
+        """Swap in the end-of-meeting transcript. The live one is kept as transcript.live.jsonl."""
+        live = self.path / "transcript.live.jsonl"
+        cur = self.path / "transcript.jsonl"
+        if cur.exists() and not live.exists():
+            os.replace(cur, live)
+        _atomic_write(cur, "".join(json.dumps(s.to_dict(), ensure_ascii=False) + "\n" for s in segments))
+
+    def live_segments(self) -> list[Segment]:
+        """The transcript as it was written during the meeting, before any refinement."""
+        live = self.path / "transcript.live.jsonl"
+        return self._read_segments(live) if live.exists() else self.segments()
 
     def write_notes(self, notes: Notes) -> Path:
         md_name, json_name = _NOTES_FILES[notes.kind]

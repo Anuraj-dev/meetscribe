@@ -214,6 +214,12 @@ def cmd_summarize(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def cmd_refine(args: argparse.Namespace, cfg: Config) -> int:
+    _call(cfg, "refine", timeout=MODEL_LOAD_TIMEOUT_S, meeting_id=args.id)
+    print("refine queued: re-transcribing from the audio, then English and final notes")
+    return 0
+
+
 def cmd_list(args: argparse.Namespace, cfg: Config) -> int:
     metas = _open_store(cfg).list_meetings()
     if not metas:
@@ -245,7 +251,7 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
         for seg in md.segments():
             speaker = meta.speakers.get(seg.speaker_id)
             name = speaker.name if speaker else seg.speaker_id
-            print(f"[{fmt_ts(seg.t0)}] {_show(name)}: {_show(seg.text)}")
+            print(f"[{fmt_ts(seg.t0)}] {_show(name)}: {_show(seg.english or seg.text)}")
     return 0
 
 
@@ -382,6 +388,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id", nargs="?", help="meeting id; default is the current or latest meeting")
     p.add_argument("--live", action="store_true", help="live notes instead of final")
     p.set_defaults(func=cmd_summarize)
+
+    p = sub.add_parser("refine", help="redo a finished meeting from its audio: transcript, speakers, English, notes")
+    p.add_argument("id", nargs="?", help="meeting id; default is the latest meeting")
+    p.set_defaults(func=cmd_refine)
 
     p = sub.add_parser("list", help="list meetings, newest first")
     p.set_defaults(func=cmd_list)

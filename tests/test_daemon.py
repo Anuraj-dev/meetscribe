@@ -448,3 +448,47 @@ def test_a_subscriber_that_falls_behind_is_cut_off(tmp_path):
         daemon._emit("tick", {"n": n})
     assert queue not in daemon._subs
     assert queue.get_nowait() is None
+
+
+def test_finish_refines_translates_and_refine_reruns_from_the_live_transcript(tmp_path):
+    import dataclasses
+
+    from meetscribe.models import Segment, Speaker
+
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings", texts=["एक", "", "दो"])
+    refine_inputs: list[list[str]] = []
+
+    def refine(audio_dir: Path, segments: list[Segment], speakers: dict[str, Speaker]):
+        refine_inputs.append([s.text for s in segments])
+        merged = dataclasses.replace(segments[0], t1=segments[-1].t1, text=" ".join(s.text for s in segments))
+        return [merged], {"me": speakers["me"], "s1": Speaker("s1", "Speaker 1", "others")}
+
+    def translate(segments: list[Segment], speakers: dict[str, Speaker]):
+        return [dataclasses.replace(s, text_en=f"EN({s.text})") for s in segments]
+
+    backends.refine, backends.translate = refine, translate
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            rec.emit("others", voice(1))
+            rec.emit("me", voice(0))
+            rec.emit("others", voice(2))
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+            md = world.store.dirs[mid]
+            assert [s.english for s in md.segments()] == ["EN(एक दो)"]
+            assert [s.text for s in md.live_segments()] == ["एक", "दो"]
+            assert set(md.meta().speakers) == {"me", "s1"}
+            assert world.summarizer.final_calls == [1]  # notes were made from the refined transcript
+
+            await call(cfg, "refine", meeting_id=mid)
+            await until(lambda: len(world.summarizer.final_calls) == 2)
+            await wait_for_state(cfg, settled)
+            assert refine_inputs == [["एक", "दो"], ["एक", "दो"]]  # both runs started from the live transcript
+            assert [s.english for s in md.segments()] == ["EN(एक दो)"]
+
+    run(body())

@@ -86,6 +86,8 @@ class MeetingDirLike(Protocol):
     def audio_dir(self) -> Path: ...
     def append_segment(self, seg: Segment) -> None: ...
     def segments(self) -> list[Segment]: ...
+    def live_segments(self) -> list[Segment]: ...
+    def replace_segments(self, segments: list[Segment]) -> None: ...
     def write_notes(self, notes: Notes) -> Path: ...
     def read_notes(self, kind: NotesKind) -> Notes | None: ...
     def rename_speaker(self, speaker_id: str, name: str) -> None: ...
@@ -112,6 +114,11 @@ class Backends:
     store: StoreLike
     close: Callable[[], None] = lambda: None
     release_llm: Callable[[], None] = lambda: None  # free the LLM's VRAM between meetings
+    # End-of-meeting passes; None skips them. `refine` re-transcribes the saved audio in
+    # longer windows and re-clusters remote voices (uses the transcriber and embedder).
+    # `translate` adds English text to each segment (uses the LLM).
+    refine: Callable[[Path, list[Segment], dict[str, Speaker]], tuple[list[Segment], dict[str, Speaker]]] | None = None
+    translate: Callable[[list[Segment], dict[str, Speaker]], list[Segment]] | None = None
 
 
 @dataclass(eq=False)
@@ -151,6 +158,9 @@ class Daemon:
         self._subs: set[asyncio.Queue[Msg | None]] = set()
         self._jobs: set[asyncio.Task] = set()
         self._llm_lock = asyncio.Lock()
+        # The transcriber and embedder are not thread-safe: live chunks and the end-of-meeting
+        # refinement of the previous meeting take turns.
+        self._stt_lock = asyncio.Lock()
         self._load_lock = asyncio.Lock()
         self._ready = asyncio.Event()
         self._shutdown = asyncio.Event()
@@ -163,6 +173,7 @@ class Daemon:
             "toggle": self._cmd_toggle,
             "mark": self._cmd_mark,
             "summarize": self._cmd_summarize,
+            "refine": self._cmd_refine,
             "rename_speaker": self._cmd_rename_speaker,
             "subscribe": self._cmd_subscribe,
             "shutdown": self._cmd_shutdown,
@@ -358,6 +369,24 @@ class Daemon:
         self._spawn(self._summarize_job(md, active, kind))
         return {"queued": True}
 
+    async def _cmd_refine(self, req: Msg, conn: Connection) -> Msg:
+        """Redo a finished meeting's end-of-meeting passes (refine, English, final notes)."""
+        await self._backends_ready()
+        md, active = self._resolve(_opt_str(req.get("meeting_id")))
+        if active is not None:
+            raise CommandError("that meeting is still recording or finalizing")
+        self._spawn(self._refine_job(md))
+        return {"queued": True}
+
+    async def _refine_job(self, md: MeetingDirLike) -> None:
+        try:
+            await self._polish(md)
+            await self._make_notes(md, None, "final")
+        except Exception as e:
+            log.exception("refining %s failed", md.id)
+            self._error = f"refine failed: {e}"
+            self._publish()
+
     async def _cmd_rename_speaker(self, req: Msg, conn: Connection) -> Msg:
         await self._backends_ready()
         speaker_id = _req_str(req, "speaker_id")
@@ -444,14 +473,15 @@ class Daemon:
 
     async def _handle_chunk(self, active: _Active, chunk: SpeechChunk) -> None:
         backends = self._require()
-        with self._busy_as("transcribing"):
-            result = await asyncio.to_thread(backends.transcriber.transcribe, chunk.samples)
-            text = result.text.strip()
-            if not text:
-                return
-            emb = None
-            if chunk.track == "others":  # only remote voices need a speaker embedding
-                emb = await asyncio.to_thread(backends.embedder.embed, chunk.samples)
+        async with self._stt_lock:
+            with self._busy_as("transcribing"):
+                result = await asyncio.to_thread(backends.transcriber.transcribe, chunk.samples)
+                text = result.text.strip()
+                if not text:
+                    return
+                emb = None
+                if chunk.track == "others":  # only remote voices need a speaker embedding
+                    emb = await asyncio.to_thread(backends.embedder.embed, chunk.samples)
         speaker_id = active.tracker.assign(chunk.track, emb, chunk.t1 - chunk.t0)
         speaker = active.tracker.speakers[speaker_id]
         seg = Segment(
@@ -535,21 +565,65 @@ class Daemon:
                 self._active = None
             self._publish()
 
-        # The recording is saved and a new one may start; the notes follow in the background.
+        # The recording is saved and a new one may start; the rest follows in the background.
+        try:
+            await self._polish(md)
+        except Exception as e:  # the live transcript is still there; notes come from it
+            log.exception("refining %s failed", meta.id)
+            self._error = f"refine failed: {e}"
         notes_path: str | None = None
         try:
-            _, path = await self._make_notes(md, active, "final")
+            _, path = await self._make_notes(md, None, "final")
             notes_path = str(path)
         except Exception as e:
             log.exception("final notes failed for %s", meta.id)
             self._error = f"final notes failed: {e}"
-            meta.error = meta.error or f"final notes failed: {e}"
-            md.save_meta(meta)
+            with contextlib.suppress(Exception):
+                fresh = md.meta()  # re-read: _polish may have saved new speakers
+                fresh.error = fresh.error or f"final notes failed: {e}"
+                md.save_meta(fresh)
         self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
         self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
         if active.error and self._active is None:
             self._error = active.error
         await self._release_llm_if_idle()
+        self._publish()
+
+    async def _polish(self, md: MeetingDirLike) -> None:
+        """Refine the saved transcript from the audio, then add English, then store both.
+
+        Always starts from the live transcript, so running it again (the `refine` command)
+        gives the same result instead of refining a refinement.
+        """
+        backends = self._require()
+        if backends.refine is None and backends.translate is None:
+            return
+        meta, segments = await asyncio.to_thread(lambda: (md.meta(), md.live_segments()))
+        if not segments:
+            return
+        speakers = dict(meta.speakers)
+        if backends.refine is not None:
+            async with self._stt_lock:
+                with self._busy_as("refining transcript"):
+                    segments, speakers = await asyncio.to_thread(
+                        backends.refine, md.audio_dir(), segments, speakers
+                    )
+        if backends.translate is not None and segments:
+            async with self._llm_lock:
+                with self._busy_as("translating"):
+                    segments = await asyncio.to_thread(backends.translate, segments, speakers)
+
+        def store() -> None:
+            md.replace_segments(segments)
+            fresh = md.meta()  # a rename may have landed meanwhile; keep its name
+            for sid, sp in speakers.items():
+                old = fresh.speakers.get(sid)
+                if old is not None and old.named:
+                    speakers[sid] = old
+            fresh.speakers = speakers
+            md.save_meta(fresh)
+
+        await asyncio.to_thread(store)
         self._publish()
 
     async def _release_llm_if_idle(self) -> None:
@@ -806,6 +880,23 @@ class _LlmSummarizer:
         )
         return dataclasses.replace(notes, model=self._server.model_name)
 
+    def translate(self, segments: list[Segment], speakers: dict[str, Speaker]) -> list[Segment]:
+        """Adds English to every segment. Names in the meeting and cfg.stt.keyterms form the glossary."""
+        from meetscribe import translate
+
+        def name(seg: Segment) -> str:
+            sp = speakers.get(seg.speaker_id)
+            return sp.name if sp else seg.speaker_id
+
+        glossary = list(dict.fromkeys([*(sp.name for sp in speakers.values() if sp.named), *self._cfg.stt.keyterms]))
+        english = translate.to_english(
+            self._chat, [translate.Line(name(s), s.text) for s in segments], glossary
+        )
+        return [
+            dataclasses.replace(s, text_en=e.text, untranslated=e.untranslated)
+            for s, e in zip(segments, english, strict=True)
+        ]
+
     def close(self) -> None:
         self._server.stop()
 
@@ -820,18 +911,35 @@ def load_backends(cfg: Config) -> Backends:
     transcriber.warmup()
     voicebook = speakers.VoiceBook(cfg.voicebook_path)
     summarizer = _LlmSummarizer(cfg)
+    embedder = speakers.Embedder(cfg.speakers)
+
+    def refine_meeting(
+        audio_dir: Path, segments: list[Segment], live: dict[str, Speaker]
+    ) -> tuple[list[Segment], dict[str, Speaker]]:
+        from meetscribe import refine
+
+        audio: dict[Track, np.ndarray] = {}
+        for track in TRACKS:
+            path = audio_dir / f"{track}.ogg"
+            # A missing track (e.g. the mic was off) is silence: nothing in it gets decoded.
+            audio[track] = refine.decode_audio(path) if path.exists() else np.zeros(0, dtype=np.float32)
+        langs = cfg.stt.languages if cfg.stt.language == "auto" else [cfg.stt.language]
+        return refine.refine(audio, segments, live, transcriber, embedder, cfg.speakers, langs, voicebook)
+
     return Backends(
         new_recorder=lambda out_dir, on_audio, replay_dir, realtime: capture.Recorder(
             cfg, out_dir, on_audio, replay_dir, realtime
         ),
         new_segmenter=lambda track: segmenter.Segmenter(cfg.vad, track),
         transcriber=transcriber,
-        embedder=speakers.Embedder(cfg.speakers),
+        embedder=embedder,
         new_tracker=lambda existing: speakers.SpeakerTracker(cfg.speakers, cfg.me_name, voicebook, existing),
         summarizer=summarizer,
         store=store_mod.Store(cfg),
         close=summarizer.close,
         release_llm=summarizer.close,
+        refine=refine_meeting,
+        translate=summarizer.translate,
     )
 
 
