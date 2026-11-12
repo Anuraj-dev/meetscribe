@@ -1,0 +1,141 @@
+"""Configuration: defaults, overridden by ~/.config/meetscribe/config.toml.
+
+Every module receives a `Config` (or one of its sections). Never read env vars or
+paths elsewhere, so tests can build a `Config` pointing at a temp dir.
+"""
+
+from __future__ import annotations
+
+import getpass
+import os
+import tomllib
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+
+HOME = Path.home()
+MODELS = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "meetscribe/models"
+
+
+def _default_me_name() -> str:
+    return getpass.getuser().capitalize()
+
+
+@dataclass
+class AudioConfig:
+    # PulseAudio/PipeWire source names; the @...@ aliases follow the current default device.
+    mic: str = "@DEFAULT_SOURCE@"
+    speakers: str = "@DEFAULT_MONITOR@"
+    sample_rate: int = 16000
+    opus_bitrate: str = "32k"
+
+
+@dataclass
+class VadConfig:
+    model: str = str(MODELS / "sherpa/silero_vad.onnx")
+    threshold: float = 0.5
+    min_silence_s: float = 0.5
+    min_speech_s: float = 0.3
+    max_speech_s: float = 15.0
+
+
+@dataclass
+class SttConfig:
+    model: str = str(MODELS / "whisper-large-v3-turbo")
+    device: str = "cuda"
+    compute_type: str = "float16"
+    # "auto" detects per segment (needed for Hinglish); or force "en" / "hi".
+    language: str = "auto"
+    beam_size: int = 5
+    # Optional decoding prompt, e.g. a line of Romanized Hinglish to bias the script.
+    initial_prompt: str = ""
+
+
+@dataclass
+class SpeakersConfig:
+    # NeMo TitaNet-small: in the M0 spike, same-voice cosine >= 0.72, different <= 0.23.
+    embedding_model: str = str(MODELS / "sherpa/nemo_en_titanet_small.onnx")
+    threshold: float = 0.5  # join an existing in-meeting cluster at or above this cosine
+    voicebook_threshold: float = 0.6  # auto-name from a remembered voice at or above this
+    min_embed_s: float = 1.0  # shorter segments inherit the track's previous speaker
+
+
+@dataclass
+class LlmConfig:
+    # Empty = auto-detect the newest LM Studio CUDA llama-server build.
+    server_bin: str = ""
+    # MiniCPM5-2B beat MiniCPM5-1B clearly in the M0 notes test; 1B is selectable here.
+    model: str = str(HOME / ".lmstudio/models/openbmb/MiniCPM5-2B-GGUF/MiniCPM5-2B-Q4_K_M.gguf")
+    host: str = "127.0.0.1"
+    port: int = 18765
+    ctx: int = 32768
+    gpu_layers: int = 99
+    temperature: float = 0.2
+
+
+@dataclass
+class NotesConfig:
+    live_interval_s: float = 180.0
+    live_think: bool = False
+    final_think: bool = True
+
+
+@dataclass
+class Config:
+    me_name: str = field(default_factory=_default_me_name)
+    data_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "meetscribe"
+    )
+    runtime_dir: Path = field(
+        default_factory=lambda: Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/meetscribe-{os.getuid()}")) / "meetscribe"
+    )
+    audio: AudioConfig = field(default_factory=AudioConfig)
+    vad: VadConfig = field(default_factory=VadConfig)
+    stt: SttConfig = field(default_factory=SttConfig)
+    speakers: SpeakersConfig = field(default_factory=SpeakersConfig)
+    llm: LlmConfig = field(default_factory=LlmConfig)
+    notes: NotesConfig = field(default_factory=NotesConfig)
+
+    @property
+    def meetings_dir(self) -> Path:
+        return self.data_dir / "meetings"
+
+    @property
+    def voicebook_path(self) -> Path:
+        return self.data_dir / "voices.json"
+
+    @property
+    def socket_path(self) -> Path:
+        return self.runtime_dir / "daemon.sock"
+
+    @property
+    def state_path(self) -> Path:
+        return self.runtime_dir / "state.json"
+
+    @property
+    def log_path(self) -> Path:
+        return self.data_dir / "daemon.log"
+
+
+CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "meetscribe/config.toml"
+
+
+def _apply(obj, data: dict) -> None:
+    for f in fields(obj):
+        if f.name not in data:
+            continue
+        cur = getattr(obj, f.name)
+        val = data[f.name]
+        if is_dataclass(cur) and isinstance(val, dict):
+            _apply(cur, val)
+        elif isinstance(cur, Path):
+            setattr(obj, f.name, Path(val).expanduser())
+        else:
+            setattr(obj, f.name, val)
+
+
+def load_config(path: Path | None = None) -> Config:
+    cfg = Config()
+    path = path or CONFIG_PATH
+    if path.exists():
+        _apply(cfg, tomllib.loads(path.read_text()))
+    return cfg
