@@ -26,7 +26,7 @@ from meetscribe.tui.format import (
 )
 from meetscribe.tui.modals import RenameModal, TitleModal
 from meetscribe.tui.widgets import Field
-from tui_fakes import (
+from tests.tui_fakes import (
     FINAL_NOTES_MD,
     FakeClient,
     FakeMeetingDir,
