@@ -8,11 +8,14 @@ lines until either side closes the connection.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import json
 import logging
 import os
 import socket
-from collections.abc import Awaitable, Callable, Iterator
+import stat
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -105,6 +108,82 @@ def stream(socket_path: Path, cmd: str, **args: Any) -> Iterator[Msg]:
             if msg.get("ok") is False:
                 raise IpcError(_error_text(msg))
             yield msg
+
+
+class AsyncClient:
+    """The asyncio twin of `request`/`stream`, for the TUI. One connection per call."""
+
+    def __init__(self, socket_path: Path, timeout: float = 5.0) -> None:
+        self.socket_path = socket_path
+        self.timeout = timeout
+
+    async def _open(self, cmd: str, args: dict[str, Any]) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        try:
+            reader, writer = await asyncio.open_unix_connection(str(self.socket_path), limit=MAX_LINE)
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise DaemonUnavailable(str(self.socket_path)) from None
+        writer.write(encode({"cmd": cmd, **args}))
+        await writer.drain()
+        return reader, writer
+
+    async def request(self, cmd: str, **args: Any) -> Msg:
+        reader, writer = await self._open(cmd, args)
+        try:
+            try:
+                line = await asyncio.wait_for(reader.readline(), self.timeout)
+            except TimeoutError:
+                raise IpcError(f"{cmd}: timed out") from None
+        finally:
+            writer.close()
+        if not line.strip():
+            raise IpcError(f"{cmd}: daemon closed the connection without a reply")
+        reply = _decode(line)
+        if reply.get("ok") is not True:
+            raise IpcError(_error_text(reply))
+        return reply
+
+    async def subscribe(self) -> AsyncIterator[Msg]:
+        """Yield events until the daemon closes the stream."""
+        reader, writer = await self._open("subscribe", {})
+        try:
+            while line := await reader.readline():
+                if not line.strip():
+                    continue
+                msg = _decode(line)
+                if msg.get("ok") is False:
+                    raise IpcError(_error_text(msg))
+                yield msg
+        finally:
+            writer.close()
+
+
+def private_dir(path: Path) -> Path:
+    """Create `path` as a 0700 directory owned by us. Refuses a symlink or someone else's dir,
+    which matters when the runtime dir falls back to a shared place like /tmp."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(FileExistsError):
+        path.mkdir(mode=0o700)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError(f"{path} is not a directory owned by this user")
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        os.chmod(path, 0o700)
+    return path
+
+
+def lock_daemon(runtime_dir: Path) -> int:
+    """Take the one-daemon-per-runtime-dir lock and return its fd; it lasts until the fd closes.
+
+    Raises AlreadyRunning when another daemon holds it. The lock, not the socket file, decides
+    who owns the socket, so two autostarts racing cannot both serve or unlink each other's socket.
+    """
+    fd = os.open(private_dir(runtime_dir) / "daemon.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise AlreadyRunning(str(runtime_dir)) from None
+    return fd
 
 
 class Connection:

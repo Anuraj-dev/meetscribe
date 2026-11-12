@@ -4,6 +4,7 @@ online clustering of the "others" track into speakers. Not thread-safe."""
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -14,6 +15,8 @@ import sherpa_onnx
 
 from meetscribe.config import SpeakersConfig
 from meetscribe.models import ME_SPEAKER_ID, Speaker, Track
+
+log = logging.getLogger("meetscribe.speakers")
 
 SAMPLE_RATE = 16000
 VOICEBOOK_VERSION = 1
@@ -65,10 +68,18 @@ class VoiceBook:
         self._path = Path(path)
         self._voices: dict[str, tuple[np.ndarray, int, float]] = {}  # name -> (unit emb, count, updated_at)
         if self._path.exists():
-            data = json.loads(self._path.read_text())
-            for name, v in data.get("voices", {}).items():
-                vec = _unit(np.asarray(v["embedding"], dtype=np.float32))
-                self._voices[name] = (vec, int(v["count"]), float(v["updated_at"]))
+            try:
+                data = json.loads(self._path.read_text())
+                for name, v in data.get("voices", {}).items():
+                    vec = _unit(np.asarray(v["embedding"], dtype=np.float32))
+                    self._voices[name] = (vec, int(v["count"]), float(v["updated_at"]))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                # A torn or hand-edited file must not stop the daemon loading. Keep it for
+                # inspection and start an empty book.
+                aside = self._path.with_name(self._path.name + ".corrupt")
+                os.replace(self._path, aside)
+                log.warning("voices file was unreadable; moved it to %s", aside)
+                self._voices = {}
 
     def names(self) -> list[str]:
         return sorted(self._voices)

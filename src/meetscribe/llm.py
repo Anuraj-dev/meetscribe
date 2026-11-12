@@ -1,7 +1,8 @@
 """llama-server lifecycle plus a minimal OpenAI-compatible chat client.
 
-The daemon starts llama-server on first use and keeps it up. `ensure_running` reuses a
-healthy server on the port, and `stop` only stops a process this object started.
+The daemon starts llama-server on first use and stops it once a meeting's notes are done.
+`ensure_running` reuses a healthy server on the port only when it serves the configured model,
+and `stop` only stops a process this object started.
 """
 
 from __future__ import annotations
@@ -66,6 +67,14 @@ def _healthy(base_url: str) -> bool:
         return False
 
 
+def _served_models(base_url: str) -> list[str]:
+    try:
+        r = httpx.get(f"{base_url}/v1/models", timeout=2.0)
+        return [str(m.get("id", "")) for m in r.json().get("data", [])]
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return []
+
+
 def strip_think(text: str) -> str:
     """Remove the reasoning part of a reply, keeping only the answer."""
     # Thinking-enabled templates often put <think> in the prompt, so the reply has only
@@ -98,8 +107,17 @@ class LlamaServer:
 
     def ensure_running(self, timeout: float = 90) -> str:
         """Start llama-server unless one is already healthy on the port. Returns base_url."""
+        if self._proc is not None and self._proc.poll() is None and _healthy(self.base_url):
+            return self.base_url
         if _healthy(self.base_url):
-            # Someone else's server (or ours from before): reuse it. stop() leaves it alone.
+            # Someone else's server: reuse it only if it serves our model. stop() leaves it alone.
+            served = _served_models(self.base_url)
+            want = Path(self.cfg.model).name
+            if not any(Path(m).name == want or m == self.model_name for m in served):
+                raise RuntimeError(
+                    f"port {self.cfg.port} already serves {', '.join(served) or 'an unknown model'}, "
+                    f"not {want}; set llm.port in config.toml"
+                )
             return self.base_url
         binary, libs = self._binary()
         env = dict(os.environ)
@@ -111,10 +129,19 @@ class LlamaServer:
             str(binary), "-m", self.cfg.model, "--host", self.cfg.host, "--port", str(self.cfg.port),
             "-ngl", str(self.cfg.gpu_layers), "-c", str(self.cfg.ctx), "--jinja",
         ]
+        # setpriv makes the kernel kill llama-server if the daemon dies without stopping it,
+        # so a crash never strands the model in VRAM.
+        if shutil.which("setpriv"):
+            args = ["setpriv", "--pdeathsig", "TERM", "--", *args]
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("ab") as log:
             self._proc = subprocess.Popen(
-                args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
+                args,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,  # a Ctrl-C meant for the daemon's terminal is not for it
             )
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

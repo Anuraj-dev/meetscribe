@@ -94,9 +94,21 @@ def test_commands_autostart_the_daemon_once_when_it_is_down(tmp_path, capsys, mo
         raise ipc.DaemonUnavailable("test: no daemon")
 
     monkeypatch.setattr(cli, "_autostart", fail_to_start)
-    assert cli.main(["stop"], cfg=cfg) == 1
+    assert cli.main(["summarize"], cfg=cfg) == 1
     assert len(calls) == 1
     assert "daemon unavailable" in capsys.readouterr().err
+
+
+def test_stop_and_mark_never_autostart(tmp_path, capsys, monkeypatch):
+    cfg = make_cfg(tmp_path)
+
+    def no_autostart(_cfg: Config) -> None:
+        raise AssertionError("stop and mark must not start the daemon")
+
+    monkeypatch.setattr(cli, "_autostart", no_autostart)
+    assert cli.main(["stop"], cfg=cfg) == 1
+    assert cli.main(["mark"], cfg=cfg) == 1
+    assert "daemon not running" in capsys.readouterr().err
 
 
 def test_show_strips_terminal_control_bytes_but_keeps_layout():
@@ -147,7 +159,7 @@ def test_cli_drives_a_recording_end_to_end(tmp_path, capsys, monkeypatch):
 
         assert cli.main(["stop"], cfg=cfg) == 0
         capsys.readouterr()
-        wait_state(cfg, lambda s: s["status"] == "idle")
+        wait_state(cfg, lambda s: s["status"] == "idle" and s["busy"] is None and s["last_meeting"] is not None)
 
         assert cli.main(["list"], cfg=cfg) == 0
         assert "Sync" in capsys.readouterr().out

@@ -82,7 +82,10 @@ def fake_llama():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            self._send({"status": "ok"})
+            if self.path == "/v1/models":
+                self._send({"data": [{"id": "/models/MiniCPM5-2B-Q4_K_M.gguf"}]})
+            else:
+                self._send({"status": "ok"})
 
         def do_POST(self):
             length = int(self.headers["Content-Length"])
@@ -150,3 +153,10 @@ def test_ensure_running_reuses_healthy_server_without_spawning(fake_llama, tmp_p
 
 def test_stop_without_start_is_a_noop(tmp_path):
     LlamaServer(LlmConfig(port=1), tmp_path / "llama.log").stop()
+
+
+def test_ensure_running_refuses_a_server_with_another_model(fake_llama, tmp_path, monkeypatch):
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no spawn")))
+    cfg = LlmConfig(port=fake_llama.port, model="/models/Something-Else.gguf")
+    with pytest.raises(RuntimeError, match="already serves"):
+        LlamaServer(cfg, tmp_path / "llama.log").ensure_running(timeout=1)

@@ -8,6 +8,7 @@ mirrors how a remembered voice carries over between meetings.
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -189,6 +190,8 @@ class FakeSummarizer:
     def __init__(self) -> None:
         self.live_calls: list[int] = []
         self.final_calls: list[int] = []
+        self.final_gate: threading.Event | None = None  # when set, final() waits for it
+        self.released = 0
 
     def live(self, segments: list[Segment], speakers: dict[str, Speaker], previous: Notes | None) -> Notes:
         self.live_calls.append(len(segments))
@@ -201,6 +204,8 @@ class FakeSummarizer:
         )
 
     def final(self, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str) -> Notes:
+        if self.final_gate is not None:
+            self.final_gate.wait(10)
         self.final_calls.append(len(segments))
         return Notes(
             kind="final",
@@ -209,6 +214,10 @@ class FakeSummarizer:
             model="fake",
             upto_t=segments[-1].t1 if segments else 0.0,
         )
+
+
+    def release(self) -> None:
+        self.released += 1
 
 
 class FakeMeetingDir:
@@ -326,5 +335,6 @@ def make_backends(
         new_tracker=new_tracker,
         summarizer=world.summarizer,
         store=world.store,
+        release_llm=world.summarizer.release,
     )
     return backends, world

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import os
+import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
@@ -34,6 +35,11 @@ async def until(pred: Callable[[], bool], timeout: float = 5.0) -> None:
         if time.monotonic() > deadline:
             raise AssertionError("condition not met in time")
         await asyncio.sleep(0.02)
+
+
+def settled(state: dict) -> bool:
+    """Idle with nothing in flight: the last meeting is saved and its final notes are written."""
+    return state["status"] in ("idle", "error") and state["busy"] is None and state["last_meeting"] is not None
 
 
 async def wait_for_state(cfg: Config, pred: Callable[[dict], bool], timeout: float = 5.0) -> dict:
@@ -107,7 +113,7 @@ def test_records_transcribes_and_finishes(tmp_path):
             assert world.embedder.calls == 3
 
             await call(cfg, "stop")
-            state = await wait_for_state(cfg, lambda s: s["status"] == "idle")
+            state = await wait_for_state(cfg, settled)
             assert state["last_meeting"]["id"] == mid
             assert state["last_meeting"]["notes_path"].endswith("notes.md")
             assert Path(state["last_meeting"]["notes_path"]).exists()
@@ -143,7 +149,7 @@ def test_bad_requests_get_clear_errors(tmp_path):
             with pytest.raises(ipc.IpcError, match="no such speaker: s9"):
                 await call(cfg, "rename_speaker", speaker_id="s9", name="Nobody")
             await call(cfg, "stop")
-            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+            await wait_for_state(cfg, settled)
 
     run(body())
 
@@ -168,7 +174,7 @@ def test_capture_failing_to_start_is_reported(tmp_path):
     run(body())
 
 
-def test_capture_error_mid_meeting_fails_the_meeting(tmp_path):
+def test_capture_ending_with_nothing_recorded_fails_the_meeting(tmp_path):
     cfg = make_cfg(tmp_path)
     backends, world = make_backends(tmp_path / "meetings")
 
@@ -176,6 +182,7 @@ def test_capture_error_mid_meeting_fails_the_meeting(tmp_path):
         async with serving(cfg, backends_loader(backends)):
             mid = (await call(cfg, "start"))["meeting_id"]
             world.recorders[0].fail("ffmpeg exited with status 1")
+            world.recorders[0].finish_replay()  # every track has ended
             # The watchdog checks once a second, so allow a few ticks.
             state = await wait_for_state(cfg, lambda s: s["status"] == "error", timeout=8)
             assert state["error"] == "capture: ffmpeg exited with status 1"
@@ -199,7 +206,7 @@ def test_replay_finishes_by_itself(tmp_path):
             assert rec.realtime is False
             rec.emit("others", voice(1))
             rec.finish_replay()
-            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+            await wait_for_state(cfg, settled)
         assert world.store.dirs[mid].meta().status == "done"
         assert len(world.store.dirs[mid].segments()) == 1
 
@@ -258,7 +265,7 @@ def test_mark_summarize_and_remembered_voice(tmp_path):
             renamed = await call(cfg, "rename_speaker", speaker_id="s1", name="Priya", remember=True, meeting_id=mid1)
             assert renamed["speaker"]["name"] == "Priya"
             await call(cfg, "stop")
-            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+            await wait_for_state(cfg, settled)
 
             # The same voice in the next meeting comes back already named.
             await call(cfg, "start")
@@ -266,12 +273,12 @@ def test_mark_summarize_and_remembered_voice(tmp_path):
             state = await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
             assert {"id": "s1", "name": "Priya", "track": "others"} in state["meeting"]["speakers"]
             await call(cfg, "stop")
-            await wait_for_state(cfg, lambda s: s["status"] == "idle")
+            await wait_for_state(cfg, settled)
 
             # Renaming a finished meeting goes straight to its files.
             await call(cfg, "rename_speaker", meeting_id=mid1, speaker_id="s1", name="Priya K")
             await call(cfg, "summarize", meeting_id=mid1, kind="final")
-            await until(lambda: world.summarizer.final_calls == [1, 1])
+            await until(lambda: world.summarizer.final_calls == [1, 1, 1])
 
         meta = world.store.dirs[mid1].meta()
         assert meta.speakers["s1"].name == "Priya K"
@@ -316,3 +323,128 @@ def test_models_failing_to_load_is_reported(tmp_path):
                 await call(cfg, "start")
 
     run(body())
+
+
+def test_one_failed_track_keeps_the_meeting_recording(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            rec.fail("me capture ended unexpectedly")
+            state = await wait_for_state(cfg, lambda s: s["error"] is not None, timeout=8)
+            assert state["status"] == "recording"
+            rec.emit("others", voice(1))
+            await wait_for_state(cfg, lambda s: s["meeting"] and s["meeting"]["segments"] == 1)
+            await call(cfg, "stop")
+            await wait_for_state(cfg, lambda s: s["status"] != "recording" and s["busy"] is None)
+        meta = world.store.dirs[mid].meta()
+        assert meta.status == "done"  # it has speech, so it is usable
+        assert meta.error == "capture: me capture ended unexpectedly"
+
+    run(body())
+
+
+def test_a_new_meeting_can_start_while_final_notes_are_written(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    gate = threading.Event()
+    world.summarizer.final_gate = gate
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            first = (await call(cfg, "start"))["meeting_id"]
+            world.recorders[0].emit("others", voice(1))
+            await wait_for_state(cfg, lambda s: s["meeting"] and s["meeting"]["segments"] == 1)
+            await call(cfg, "stop")
+            state = await wait_for_state(cfg, lambda s: s["status"] == "idle" and s["busy"] == "writing notes")
+            assert world.store.dirs[first].meta().status == "done"
+            second = (await call(cfg, "start"))["meeting_id"]
+            assert second != first
+            gate.set()
+            await until(lambda: world.summarizer.final_calls == [1])
+            assert world.store.dirs[first].read_notes("final") is not None
+            # The LLM stays loaded while the second meeting records.
+            assert world.summarizer.released == 0
+            await call(cfg, "stop")
+            await until(lambda: len(world.summarizer.final_calls) == 2)
+            await until(lambda: world.summarizer.released == 1)
+
+    run(body())
+
+
+def test_interrupted_meetings_are_marked_failed_at_startup(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    md = world.store.create_meeting("crashed", time.time() - 60, "Tester")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            pass
+
+    run(body())
+    meta = md.meta()
+    assert meta.status == "failed"
+    assert meta.error.startswith("interrupted")
+
+
+def test_a_second_daemon_on_the_same_runtime_dir_is_refused(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, _ = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            with pytest.raises(ipc.AlreadyRunning):
+                await Daemon(cfg, backends_loader(backends)).run()
+            # The first daemon's socket is untouched.
+            assert (await call(cfg, "status"))["ok"]
+
+    run(body())
+
+
+def test_models_load_again_after_a_failure(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, _ = make_backends(tmp_path / "meetings")
+    attempts = []
+
+    def flaky(_cfg: Config) -> Backends:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("GPU busy")
+        return backends
+
+    async def body():
+        async with serving(cfg, flaky):
+            assert (await call(cfg, "status"))["state"]["status"] == "error"
+            await call(cfg, "start")
+            state = (await call(cfg, "status"))["state"]
+            assert state["status"] == "recording"
+            assert state["error"] is None
+
+    run(body())
+
+
+def test_live_notes_need_a_recording(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    world.store.create_meeting("old", time.time() - 60, "Tester")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            with pytest.raises(ipc.IpcError, match="live notes need a recording"):
+                await call(cfg, "summarize", kind="live")
+
+    run(body())
+
+
+def test_a_subscriber_that_falls_behind_is_cut_off(tmp_path):
+    cfg = make_cfg(tmp_path)
+    daemon = Daemon(cfg, lambda _c: None)  # never run; only the event fan-out is exercised
+    queue: asyncio.Queue = asyncio.Queue(maxsize=2)
+    daemon._subs.add(queue)
+    for n in range(3):
+        daemon._emit("tick", {"n": n})
+    assert queue not in daemon._subs
+    assert queue.get_nowait() is None

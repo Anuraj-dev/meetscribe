@@ -1,4 +1,5 @@
 import asyncio
+import os
 import socket
 from pathlib import Path
 
@@ -146,3 +147,53 @@ def test_handler_sees_client_disconnect(tmp_path):
             await server.wait_closed()
 
     run(body())
+
+
+def test_async_client_requests_and_subscribes(tmp_path):
+    sock = tmp_path / "d" / "daemon.sock"
+
+    async def handler(req: Msg, conn: Connection) -> Msg | None:
+        if req["cmd"] == "subscribe":
+            for n in range(3):
+                await conn.send({"event": "tick", "data": {"n": n}})
+            return None
+        return await echo_handler(req, conn)
+
+    async def body():
+        server = await ipc.serve(sock, handler)
+        try:
+            client = ipc.AsyncClient(sock)
+            reply = await client.request("hello", x=1)
+            assert reply["echo"] == {"cmd": "hello", "x": 1}
+            with pytest.raises(IpcError, match="nope"):
+                await client.request("fail")
+            events = [e async for e in client.subscribe()]
+            assert [e["data"]["n"] for e in events] == [0, 1, 2]
+        finally:
+            server.close()
+            await server.wait_closed()
+        with pytest.raises(DaemonUnavailable):
+            await ipc.AsyncClient(tmp_path / "missing.sock").request("status")
+
+    run(body())
+
+
+def test_daemon_lock_admits_one_holder(tmp_path):
+    first = ipc.lock_daemon(tmp_path / "run")
+    try:
+        with pytest.raises(AlreadyRunning):
+            ipc.lock_daemon(tmp_path / "run")
+    finally:
+        os.close(first)
+    os.close(ipc.lock_daemon(tmp_path / "run"))  # free again once the holder closes
+
+
+def test_private_dir_refuses_a_symlink(tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = tmp_path / "rt"
+    link.symlink_to(target)
+    with pytest.raises(PermissionError):
+        ipc.private_dir(link)
+    made = ipc.private_dir(tmp_path / "fresh")
+    assert (made.stat().st_mode & 0o777) == 0o700

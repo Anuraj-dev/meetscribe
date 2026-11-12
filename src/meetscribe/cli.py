@@ -53,22 +53,31 @@ def _query(cfg: Config, cmd: str) -> ipc.Msg | None:
         return None
 
 
-def _call(cfg: Config, cmd: str, timeout: float = QUICK_TIMEOUT_S, **args: object) -> ipc.Msg:
-    """One command. Starts the daemon first when nothing is listening. None-valued args are omitted."""
+def _call(
+    cfg: Config, cmd: str, timeout: float = QUICK_TIMEOUT_S, autostart: bool = True, **args: object
+) -> ipc.Msg:
+    """One command. Starts the daemon first when nothing is listening, unless autostart is
+    False (commands that only make sense against a running meeting). None-valued args are omitted."""
     kwargs = {k: v for k, v in args.items() if v is not None}
     try:
         return ipc.request(cfg.socket_path, cmd, timeout=timeout, **kwargs)
     except ipc.DaemonUnavailable:
+        if not autostart:
+            raise CliError("daemon not running") from None
         _autostart(cfg)
         return ipc.request(cfg.socket_path, cmd, timeout=timeout, **kwargs)
+
+
+def ensure_daemon(cfg: Config) -> None:
+    """Start the daemon unless one already answers. Used by the TUI."""
+    if _query(cfg, "status") is None:
+        _autostart(cfg)
 
 
 def _autostart(cfg: Config) -> None:
     """Launch a detached daemon, logging to daemon.log, and wait until its socket answers."""
     cfg.log_path.parent.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, "-m", "meetscribe", "daemon", "--foreground"]
-    if shutil.which("setsid"):
-        argv = ["setsid", *argv]
     with open(cfg.log_path, "ab") as log:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     deadline = time.monotonic() + AUTOSTART_TIMEOUT_S
@@ -140,7 +149,7 @@ def cmd_start(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def cmd_stop(args: argparse.Namespace, cfg: Config) -> int:
-    reply = _call(cfg, "stop")
+    reply = _call(cfg, "stop", autostart=False)
     print(f"stopped {reply['meeting_id']}; finalizing in the background (see `meetscribe status`)")
     return 0
 
@@ -155,7 +164,7 @@ def cmd_toggle(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def cmd_mark(args: argparse.Namespace, cfg: Config) -> int:
-    reply = _call(cfg, "mark", note=args.note or None)
+    reply = _call(cfg, "mark", autostart=False, note=args.note or None)
     print(f"marked at {fmt_ts(reply['t'])}")
     return 0
 
@@ -402,6 +411,9 @@ def main(argv: list[str] | None = None, cfg: Config | None = None) -> int:
     except ipc.DaemonUnavailable as e:
         print(f"meetscribe: daemon unavailable: {_show(e)}", file=sys.stderr)
         return 1
-    except (CliError, ipc.IpcError) as e:
+    except ipc.AlreadyRunning:
+        print("meetscribe: a daemon is already running", file=sys.stderr)
+        return 1
+    except (CliError, ipc.IpcError, OSError) as e:
         print(f"meetscribe: {_show(e)}", file=sys.stderr)
         return 1

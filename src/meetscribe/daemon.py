@@ -39,6 +39,8 @@ log = logging.getLogger("meetscribe.daemon")
 
 Handler = Callable[[Msg, Connection], Awaitable[Msg | None]]
 
+SUBSCRIBER_BACKLOG = 1000  # events a subscriber may fall behind before it is disconnected
+
 
 class RecorderLike(Protocol):
     def start(self) -> None: ...
@@ -93,6 +95,7 @@ class StoreLike(Protocol):
     def create_meeting(self, title: str | None, started_at: float, me_name: str) -> MeetingDirLike: ...
     def open(self, meeting_id: str) -> MeetingDirLike: ...  # KeyError when missing
     def latest(self) -> MeetingDirLike | None: ...
+    def list_meetings(self) -> list[MeetingMeta]: ...
 
 
 RecorderFactory = Callable[[Path, Callable[[Track, np.ndarray, int], None], Path | None, bool], RecorderLike]
@@ -108,6 +111,7 @@ class Backends:
     summarizer: SummarizerLike
     store: StoreLike
     close: Callable[[], None] = lambda: None
+    release_llm: Callable[[], None] = lambda: None  # free the LLM's VRAM between meetings
 
 
 @dataclass(eq=False)
@@ -121,6 +125,7 @@ class _Active:
     tracker: TrackerLike
     chunks: asyncio.Queue[SpeechChunk | None]
     stop_event: asyncio.Event
+    replay: bool = False
     segments: list[Segment] = field(default_factory=list)
     recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=4))
     fed: dict[Track, float] = field(default_factory=lambda: {t: 0.0 for t in TRACKS})  # audio seconds per track
@@ -143,9 +148,10 @@ class Daemon:
         self._busy: list[str] = []
         self._notes: tuple[str, Notes] | None = None
         self._last_meeting: dict[str, Any] | None = None
-        self._subs: set[asyncio.Queue[Msg]] = set()
+        self._subs: set[asyncio.Queue[Msg | None]] = set()
         self._jobs: set[asyncio.Task] = set()
         self._llm_lock = asyncio.Lock()
+        self._load_lock = asyncio.Lock()
         self._ready = asyncio.Event()
         self._shutdown = asyncio.Event()
         self._shutting_down = False
@@ -165,32 +171,61 @@ class Daemon:
     # ---- lifecycle -------------------------------------------------------------------------
 
     async def run(self) -> None:
-        """Serve until shutdown. Removes the socket and state file on the way out."""
+        """Serve until shutdown. Removes the socket and state file on the way out.
+
+        Raises ipc.AlreadyRunning when another daemon owns the runtime dir.
+        """
         self._loop = asyncio.get_running_loop()
-        server = await ipc.serve(self.cfg.socket_path, self._handle)
-        ticker = asyncio.create_task(self._tick_loop())
+        lock = ipc.lock_daemon(self.cfg.runtime_dir)
         try:
-            self._publish()
+            server = await ipc.serve(self.cfg.socket_path, self._handle)
+            ticker = asyncio.create_task(self._tick_loop())
+            try:
+                self._publish()
+                if await self._load_backends():
+                    self._repair_interrupted()
+                    self._restore_last_meeting()
+                self._ready.set()
+                self._publish()
+                await self._shutdown.wait()
+            finally:
+                server.close()
+                ticker.cancel()
+                await asyncio.gather(*list(self._jobs), return_exceptions=True)
+                if self._backends is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(self._backends.close)
+                # Safe while we hold the lock: no other daemon can own these paths.
+                self.cfg.socket_path.unlink(missing_ok=True)
+                self.cfg.state_path.unlink(missing_ok=True)
+        finally:
+            os.close(lock)
+
+    async def _load_backends(self) -> bool:
+        """Load the models once; after a failure, each command that needs them tries again."""
+        async with self._load_lock:
+            if self._backends is not None:
+                return True
             try:
                 with self._busy_as("loading models"):
                     self._backends = await asyncio.to_thread(self._load, self.cfg)
-                self._restore_last_meeting()
             except Exception as e:
                 log.exception("loading models failed")
                 self._load_error = str(e) or type(e).__name__
                 self._error = f"loading models failed: {self._load_error}"
-            self._ready.set()
+                return False
+            self._load_error = None
+            self._error = None
+            return True
+
+    async def _backends_ready(self) -> Backends:
+        await self._ready.wait()
+        if self._shutting_down:
+            raise CommandError("the daemon is shutting down")
+        if self._backends is None:
+            await self._load_backends()
             self._publish()
-            await self._shutdown.wait()
-        finally:
-            server.close()
-            ticker.cancel()
-            await asyncio.gather(*list(self._jobs), return_exceptions=True)
-            if self._backends is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self._backends.close)
-            self.cfg.socket_path.unlink(missing_ok=True)
-            self.cfg.state_path.unlink(missing_ok=True)
+        return self._require()
 
     def request_shutdown(self) -> None:
         """Finish any recording, then let run() return. Safe to call more than once."""
@@ -213,15 +248,23 @@ class Daemon:
         return await handler(req, conn)
 
     async def _tick_loop(self) -> None:
-        """Once a second: publish state (level meters, elapsed time) and fail the meeting on capture errors."""
+        """Once a second: publish state (level meters, elapsed time) and watch capture.
+
+        A failed track is reported but does not end the meeting while the other track still
+        records. The meeting finishes once capture has ended: a replay ran out, or every live
+        track died.
+        """
         while True:
             await asyncio.sleep(1.0)
             active = self._active
             if active is None:
                 continue
-            if not active.stopping and active.error is None and active.recorder.error:
-                active.error = f"capture: {active.recorder.error}"
-                self._begin_finish(active)
+            if not active.stopping:
+                if active.error is None and active.recorder.error:
+                    active.error = f"capture: {active.recorder.error}"
+                    self._error = active.error
+                if await asyncio.to_thread(active.recorder.wait_done, 0):
+                    self._begin_finish(active)
             self._publish()
 
     # ---- commands --------------------------------------------------------------------------
@@ -230,8 +273,7 @@ class Daemon:
         return {"state": self._state()}
 
     async def _cmd_start(self, req: Msg, conn: Connection) -> Msg:
-        await self._ready.wait()
-        backends = self._require()
+        backends = await self._backends_ready()
         if self._active is not None:
             raise CommandError("still finalizing the previous meeting" if self._active.stopping else "already recording")
         replay = _opt_str(req.get("replay"))
@@ -242,7 +284,12 @@ class Daemon:
         meta.stt_model = Path(self.cfg.stt.model).name
         meta.llm_model = Path(self.cfg.llm.model).stem
         md.save_meta(meta)
-        recorder = backends.new_recorder(md.audio_dir(), self._on_audio, Path(replay) if replay else None, realtime)
+
+        def on_audio(track: Track, samples: np.ndarray, _offset: int) -> None:
+            # Bound to this meeting, so a late callback can never feed the next one.
+            self._on_audio(active, track, samples)
+
+        recorder = backends.new_recorder(md.audio_dir(), on_audio, Path(replay) if replay else None, realtime)
         active = _Active(
             md=md,
             meta=meta,
@@ -251,11 +298,13 @@ class Daemon:
             tracker=backends.new_tracker(None),
             chunks=asyncio.Queue(),
             stop_event=asyncio.Event(),
+            replay=replay is not None,
         )
         # Publish the meeting before capture starts, so the first audio callback is not dropped.
         self._active = active
         try:
-            recorder.start()
+            # A replay decodes its audio in start(); keep that off the event loop.
+            await asyncio.to_thread(recorder.start)
         except Exception as e:
             with contextlib.suppress(Exception):
                 recorder.stop()
@@ -271,8 +320,6 @@ class Daemon:
         self._error = None
         active.worker = self._spawn(self._transcribe_loop(active))
         active.live = self._spawn(self._live_loop(active))
-        if replay:
-            self._spawn(self._watch_replay(active))
         self._publish()
         return {"meeting_id": meta.id}
 
@@ -299,18 +346,20 @@ class Daemon:
         return {"t": t}
 
     async def _cmd_summarize(self, req: Msg, conn: Connection) -> Msg:
-        await self._ready.wait()
-        self._require()
+        await self._backends_ready()
         md, active = self._resolve(_opt_str(req.get("meeting_id")))
+        if active is not None and active.stopping:
+            active = None  # finalizing: its final notes are on the way; summarize from disk
         kind = req.get("kind") or ("live" if active is not None else "final")
         if kind not in ("live", "final"):
             raise CommandError(f"kind must be live or final, not {kind!r}")
+        if kind == "live" and active is None:
+            raise CommandError("live notes need a recording in progress")
         self._spawn(self._summarize_job(md, active, kind))
         return {"queued": True}
 
     async def _cmd_rename_speaker(self, req: Msg, conn: Connection) -> Msg:
-        await self._ready.wait()
-        self._require()
+        await self._backends_ready()
         speaker_id = _req_str(req, "speaker_id")
         name = _req_str(req, "name")
         remember = req.get("remember") is True
@@ -337,10 +386,10 @@ class Daemon:
 
     async def _cmd_subscribe(self, req: Msg, conn: Connection) -> None:
         """Stream events until the client leaves. Writes its own lines, so it returns None."""
-        queue: asyncio.Queue[Msg] = asyncio.Queue()
+        queue: asyncio.Queue[Msg | None] = asyncio.Queue(maxsize=SUBSCRIBER_BACKLOG)
         self._subs.add(queue)
         gone = asyncio.ensure_future(_client_gone(conn))
-        getter: asyncio.Future[Msg] | None = None
+        getter: asyncio.Future[Msg | None] | None = None
         try:
             await conn.send({"event": "state", "data": self._state()})
             while True:
@@ -348,7 +397,10 @@ class Daemon:
                 await asyncio.wait({getter, gone}, return_when=asyncio.FIRST_COMPLETED)
                 if not getter.done():
                     return None
-                await conn.send(getter.result())
+                event = getter.result()
+                if event is None:  # fell too far behind; it reconnects and resyncs
+                    return None
+                await conn.send(event)
         except OSError:
             return None
         finally:
@@ -363,18 +415,17 @@ class Daemon:
 
     # ---- meeting pipeline ------------------------------------------------------------------
 
-    def _on_audio(self, track: Track, samples: np.ndarray, _offset: int) -> None:
+    def _on_audio(self, active: _Active, track: Track, samples: np.ndarray) -> None:
         """Called from capture reader threads."""
         loop = self._loop
         if loop is None:
             return
         with contextlib.suppress(RuntimeError):  # loop already closed during shutdown
-            loop.call_soon_threadsafe(self._feed, track, samples)
+            loop.call_soon_threadsafe(self._feed, active, track, samples)
 
-    def _feed(self, track: Track, samples: np.ndarray) -> None:
-        active = self._active
-        if active is None:
-            return
+    def _feed(self, active: _Active, track: Track, samples: np.ndarray) -> None:
+        if active.worker is not None and active.worker.done():
+            return  # the meeting is drained; nothing reads these chunks any more
         active.fed[track] += len(samples) / self.cfg.audio.sample_rate
         for chunk in active.segmenters[track].feed(samples):
             active.chunks.put_nowait(chunk)
@@ -437,15 +488,6 @@ class Daemon:
                 self._error = f"live notes failed: {e}"
                 self._publish()
 
-    async def _watch_replay(self, active: _Active) -> None:
-        """A replay ends by itself once all of its audio was fed; finish the meeting then."""
-        while True:
-            done = await asyncio.to_thread(active.recorder.wait_done, 0.5)
-            if done or active.stopping:
-                break
-        if done and not active.stopping:
-            self._begin_finish(active)
-
     def _begin_finish(self, active: _Active) -> asyncio.Task:
         """Start finalizing a meeting once. Returns the same task on repeat calls."""
         if active.finish is None:
@@ -456,6 +498,7 @@ class Daemon:
         return active.finish
 
     async def _finish(self, active: _Active) -> None:
+        """Drain and save the meeting, free the daemon for the next one, then write final notes."""
         md, meta = active.md, active.meta
         try:
             try:
@@ -463,43 +506,61 @@ class Daemon:
             except Exception as e:
                 active.error = active.error or f"capture stop failed: {e}"
             active.error = active.error or active.recorder.error
-            # Feeds scheduled before the recorder joined its threads run before this point,
-            # so flushing and the sentinel below see every chunk.
-            for segmenter in active.segmenters.values():
-                for chunk in segmenter.flush():
-                    active.chunks.put_nowait(chunk)
-            active.chunks.put_nowait(None)
+            try:
+                # Feeds scheduled before the recorder joined its threads run before this point,
+                # so flushing and the sentinel below see every chunk.
+                for segmenter in active.segmenters.values():
+                    for chunk in segmenter.flush():
+                        active.chunks.put_nowait(chunk)
+            finally:
+                active.chunks.put_nowait(None)  # always, or the transcriber waits forever
             if active.worker is not None:
                 await active.worker
             if active.live is not None:
                 await active.live
 
-            meta.ended_at = time.time()
+            meta.ended_at = meta.started_at + self._elapsed(active) if active.replay else time.time()
             meta.speakers = dict(active.tracker.speakers)
-            meta.status = "failed" if active.error else "done"
+            # One dead track still leaves a usable meeting; only a meeting with nothing in it failed.
+            meta.status = "failed" if active.error and not active.segments else "done"
             meta.error = active.error
             md.save_meta(meta)
-
-            notes_path: str | None = None
-            try:
-                _, path = await self._make_notes(md, active, "final")
-                notes_path = str(path)
-            except Exception as e:
-                log.exception("final notes failed for %s", meta.id)
-                self._error = f"final notes failed: {e}"
-                meta.error = meta.error or f"final notes failed: {e}"
-                md.save_meta(meta)
-            self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
-            self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
-            if active.error:
-                self._error = active.error
+            self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": None}
         except Exception as e:
             log.exception("finishing meeting %s failed", meta.id)
             self._error = f"finishing meeting failed: {e}"
+            return
         finally:
             if self._active is active:
                 self._active = None
             self._publish()
+
+        # The recording is saved and a new one may start; the notes follow in the background.
+        notes_path: str | None = None
+        try:
+            _, path = await self._make_notes(md, active, "final")
+            notes_path = str(path)
+        except Exception as e:
+            log.exception("final notes failed for %s", meta.id)
+            self._error = f"final notes failed: {e}"
+            meta.error = meta.error or f"final notes failed: {e}"
+            md.save_meta(meta)
+        self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
+        self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
+        if active.error and self._active is None:
+            self._error = active.error
+        await self._release_llm_if_idle()
+        self._publish()
+
+    async def _release_llm_if_idle(self) -> None:
+        """Stop the LLM after a meeting's notes, unless another meeting already needs it."""
+        backends = self._backends
+        if backends is None:
+            return
+        async with self._llm_lock:
+            if self._active is None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(backends.release_llm)
 
     async def _summarize_job(self, md: MeetingDirLike, active: _Active | None, kind: NotesKind) -> None:
         try:
@@ -565,6 +626,28 @@ class Daemon:
         """Audio seconds recorded so far. Correct for replays fed faster than real time."""
         return max(active.fed.values(), default=0.0)
 
+    def _repair_interrupted(self) -> None:
+        """Meetings left recording or finalizing by a crash or kill are marked failed."""
+        store = self._require().store
+        try:
+            metas = store.list_meetings()
+        except Exception:
+            log.exception("could not list meetings")
+            return
+        for meta in metas:
+            if meta.status not in ("recording", "finalizing"):
+                continue
+            try:
+                md = store.open(meta.id)
+                segments = md.segments()
+                meta.status = "failed"
+                meta.ended_at = meta.ended_at or meta.started_at + max((seg.t1 for seg in segments), default=0.0)
+                meta.error = meta.error or "interrupted: the daemon stopped before the meeting finished"
+                md.save_meta(meta)
+                log.warning("marked interrupted meeting %s as failed", meta.id)
+            except Exception:
+                log.exception("could not repair meeting %s", meta.id)
+
     def _restore_last_meeting(self) -> None:
         backends = self._require()
         try:
@@ -610,8 +693,15 @@ class Daemon:
             log.error("background job failed", exc_info=task.exception())
 
     def _emit(self, event: str, data: Msg) -> None:
-        for queue in self._subs:
-            queue.put_nowait({"event": event, "data": data})
+        for queue in list(self._subs):
+            try:
+                queue.put_nowait({"event": event, "data": data})
+            except asyncio.QueueFull:
+                # A stuck client must not grow memory without bound: cut it off.
+                self._subs.discard(queue)
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(None)
 
     def _publish(self) -> None:
         """Write state.json atomically and tell subscribers."""
@@ -702,7 +792,6 @@ class _LlmSummarizer:
         self._server = llm.LlamaServer(cfg.llm, cfg.log_path)
 
     def _chat(self, messages: list[dict], think: bool) -> str:
-        self._server.ensure_running()
         return self._server.chat(messages, think)
 
     def live(self, segments: list[Segment], speakers: dict[str, Speaker], previous: Notes | None) -> Notes:
@@ -742,6 +831,7 @@ def load_backends(cfg: Config) -> Backends:
         summarizer=summarizer,
         store=store_mod.Store(cfg),
         close=summarizer.close,
+        release_llm=summarizer.close,
     )
 
 

@@ -638,3 +638,16 @@ def test_save_screenshot_of_a_live_meeting():
             assert "<svg" in Path(path).read_text(encoding="utf-8")
 
     asyncio.run(scenario())
+
+
+def test_real_client_and_daemon_starter_exist(tmp_path):
+    """The app builds its real client and autostart helper lazily; both must resolve."""
+    from meetscribe.config import Config
+    from meetscribe.tui import app as app_mod
+
+    cfg = Config(data_dir=tmp_path / "data", runtime_dir=tmp_path / "run")
+    client = app_mod._make_client(cfg)
+    assert callable(client.request) and callable(client.subscribe)
+    from meetscribe.cli import ensure_daemon
+
+    assert callable(ensure_daemon)

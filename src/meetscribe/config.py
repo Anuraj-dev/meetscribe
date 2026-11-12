@@ -85,8 +85,11 @@ class Config:
     data_dir: Path = field(
         default_factory=lambda: Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "meetscribe"
     )
+    # The daemon checks this is a private dir it owns (ipc.private_dir) before using it.
     runtime_dir: Path = field(
-        default_factory=lambda: Path(os.environ.get("XDG_RUNTIME_DIR", f"/tmp/meetscribe-{os.getuid()}")) / "meetscribe"
+        default_factory=lambda: Path(os.environ["XDG_RUNTIME_DIR"]) / "meetscribe"
+        if os.environ.get("XDG_RUNTIME_DIR")
+        else Path(f"/tmp/meetscribe-{os.getuid()}")
     )
     audio: AudioConfig = field(default_factory=AudioConfig)
     vad: VadConfig = field(default_factory=VadConfig)

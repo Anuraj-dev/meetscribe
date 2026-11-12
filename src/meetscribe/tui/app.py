@@ -59,7 +59,7 @@ def _make_store(cfg: Config) -> Store:
 
 
 def _start_daemon(cfg: Config) -> None:
-    from meetscribe.ipc import ensure_daemon
+    from meetscribe.cli import ensure_daemon
 
     ensure_daemon(cfg)
 

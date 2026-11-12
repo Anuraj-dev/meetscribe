@@ -294,3 +294,12 @@ def test_pipeline_every_chunk_matches_its_truth_speaker(pipeline_run):
         cluster_of_truth.setdefault(tid, set()).add(sid)
     for truth_id, clusters in cluster_of_truth.items():
         assert len(clusters) == 1, (truth_id, clusters)
+
+
+def test_corrupt_voicebook_is_moved_aside(tmp_path):
+    path = tmp_path / "voices.json"
+    path.write_text("{not json")
+    book = VoiceBook(path)
+    assert book.names() == []
+    assert not path.exists()
+    assert (tmp_path / "voices.json.corrupt").read_text() == "{not json"
