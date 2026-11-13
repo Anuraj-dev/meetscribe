@@ -396,3 +396,112 @@ def test_who_said_what_has_one_line_per_person():
         "- Priya: asked about pricing.",
         "- Arjun",
     ]
+
+
+# cloud notes (JSON contract, rendered and validated locally)
+
+CLOUD_SEGS = [
+    seg(1, 21.0, 25.0, "s1", "Website design aaj freeze kar dete hain."),
+    seg(2, 30.0, 34.0, "me", "Main mobile version Monday tak bana dunga."),
+]
+
+
+class FakeJsonChat:
+    def __init__(self, reply: dict):
+        self.reply = reply
+        self.calls: list[tuple[list[dict], bool]] = []
+
+    def __call__(self, messages: list[dict], think: bool) -> dict:
+        self.calls.append((messages, think))
+        return self.reply
+
+
+def test_cloud_notes_send_the_original_hinglish_and_render_the_local_format():
+    from meetscribe.summarize import CLOUD_SYSTEM, cloud_notes
+
+    segs = [*CLOUD_SEGS]
+    segs[0] = Segment(**{**segs[0].__dict__, "text_en": "Let's freeze the website design today."})
+    chat = FakeJsonChat({
+        "tldr": "The team froze the website design and split the mobile work.",
+        "decisions": [{"text": "Freeze the website design today.", "by": "Priya", "at": "00:00:21"}],
+        "action_items": [{"owner": "Raja", "task": "Build the mobile version.", "due": "Monday", "at": "00:00:30"}],
+        "open_questions": [],
+        "who_said_what": [{"name": "Priya", "summary": "Asked to freeze the design."}],
+    })
+    notes = cloud_notes(chat, "final", segs, SPEAKERS, [Mark(t=22.0, note="design")], "Sync", think=True)
+
+    messages, think = chat.calls[0]
+    assert think and messages[0] == {"role": "system", "content": CLOUD_SYSTEM}
+    assert "Website design aaj freeze kar dete hain." in messages[1]["content"]  # not the English pass
+    assert "Meeting title: Sync" in messages[1]["content"]
+    assert section(notes.markdown, "Decisions") == "- Freeze the website design today. — Priya [00:00:21]\n"
+    assert section(notes.markdown, "Action items") == "- Raja: Build the mobile version. (due Monday) [00:00:30]\n"
+    assert section(notes.markdown, "Open questions") == "- None\n"
+    assert "- Priya: Asked to freeze the design." in section(notes.markdown, "Who said what")
+    assert notes.kind == "final" and notes.upto_t == 34.0
+
+
+def test_cloud_notes_drop_items_with_invented_times_names_or_missing_fields():
+    from meetscribe.summarize import cloud_notes
+
+    chat = FakeJsonChat({
+        "tldr": "Short.",
+        "decisions": [
+            {"text": "Real one.", "by": "Priya", "at": "00:00:22"},
+            {"text": "Invented time.", "by": "Priya", "at": "00:40:00"},
+            {"text": "No time.", "by": "Priya"},
+            {"text": "Bad time.", "at": "soon"},
+            "not an object",
+        ],
+        "action_items": [{"owner": "Raja", "task": "", "at": "00:00:30"}],
+        "open_questions": "not a list",
+        "who_said_what": [{"name": "Somebody Else", "summary": "Not in the meeting."}],
+    })
+    md = cloud_notes(chat, "live", CLOUD_SEGS, SPEAKERS, [], "", think=False).markdown
+    assert section(md, "Decisions") == "- Real one. — Priya [00:00:22]\n"
+    assert section(md, "Action items") == "- None\n"
+    assert section(md, "Open questions") == "- None\n"
+    assert section(md, "Who said what") == "- None\n"
+
+
+def test_cloud_notes_unknown_attribution_is_left_off_not_kept():
+    from meetscribe.summarize import cloud_notes
+
+    chat = FakeJsonChat({"tldr": "x", "decisions": [{"text": "Ship it.", "by": "Bob", "at": "00:00:21"}]})
+    md = cloud_notes(chat, "live", CLOUD_SEGS, SPEAKERS, [], "", think=False).markdown
+    assert section(md, "Decisions") == "- Ship it. [00:00:21]\n"
+
+
+def test_cloud_notes_empty_meeting_makes_no_call():
+    from meetscribe.summarize import cloud_notes
+
+    chat = FakeJsonChat({})
+    notes = cloud_notes(chat, "live", [], SPEAKERS, [], "", think=False)
+    assert chat.calls == [] and section(notes.markdown, "Decisions") == "- None\n"
+
+
+def test_cloud_notes_split_a_long_transcript_and_merge_the_parts(monkeypatch):
+    import json
+
+    from meetscribe import summarize
+
+    monkeypatch.setattr(summarize, "CLOUD_PART_CHARS", 60)
+    replies = iter([
+        {"tldr": "part one", "decisions": [{"text": "A.", "by": "Priya", "at": "00:00:21"}]},
+        {"tldr": "part two", "action_items": [{"owner": "Raja", "task": "B.", "at": "00:00:30"}]},
+        {"tldr": "Whole meeting.", "decisions": [{"text": "A.", "by": "Priya", "at": "00:00:21"}],
+         "action_items": [{"owner": "Raja", "task": "B.", "at": "00:00:30"}]},
+    ])
+    calls: list[tuple[list[dict], bool]] = []
+
+    def fake(messages, think):
+        calls.append((messages, think))
+        return next(replies)
+
+    notes = summarize.cloud_notes(fake, "final", CLOUD_SEGS, SPEAKERS, [], "Sync", think=True)
+    assert [think for _, think in calls] == [False, False, True]  # parts without thinking, merge with
+    assert "part 1 of 2" in calls[0][0][1]["content"] and "part 2 of 2" in calls[1][0][1]["content"]
+    assert calls[2][0][0]["content"] == summarize.CLOUD_MERGE_SYSTEM
+    assert json.loads(calls[2][0][1]["content"])["parts"][1]["tldr"] == "part two"
+    assert section(notes.markdown, "TL;DR") == "Whole meeting.\n"
+    assert section(notes.markdown, "Action items") == "- Raja: B. [00:00:30]\n"

@@ -7,8 +7,10 @@ worked on MiniCPM5-2B; strict JSON schemas did not work on these small models.
 
 from __future__ import annotations
 
+import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from meetscribe.llm import ChatFn
@@ -90,11 +92,14 @@ class _Turn:
     t1: float
 
 
-def format_transcript(segments: list[Segment], speakers: dict[str, Speaker]) -> str:
-    """One line per turn: `[hh:mm:ss] Name: text`. Same-speaker segments with small gaps merge."""
+def format_transcript(
+    segments: list[Segment], speakers: dict[str, Speaker], original: bool = False
+) -> str:
+    """One line per turn: `[hh:mm:ss] Name: text`. Same-speaker segments with small gaps merge.
+    `original` uses the spoken (Hinglish) text instead of the English pass."""
     turns: list[_Turn] = []
     for seg in sorted(segments, key=lambda s: s.t0):
-        text = " ".join(seg.english.split())
+        text = " ".join((seg.text if original else seg.english).split())
         if not text:
             continue
         if turns and turns[-1].speaker_id == seg.speaker_id and seg.t0 - turns[-1].t1 < TURN_GAP_S:
@@ -235,6 +240,130 @@ def final_notes(
         generated_at=time.time(),
         upto_t=upto,
     )
+
+
+# --- cloud notes ------------------------------------------------------------------------
+# voisu's formatting contract, applied to notes: the model returns structured JSON, never the
+# document; meetscribe validates every item (cited time, speaker name) and renders the Markdown
+# itself. Fidelity outranks polish: an item that fails a check is dropped, not repaired.
+
+CLOUD_SYSTEM = """\
+You write meeting notes from a transcript. Each line is `[hh:mm:ss] Name: text`. Speech mixes \
+Hindi written in Latin letters with English (Hinglish). Write the notes in English.
+
+Fidelity outranks polish:
+- Include only what was actually said. Never invent tasks, owners, dates or decisions.
+- The transcript comes from speech recognition and has errors. Skip fragments whose meaning is \
+unclear instead of guessing.
+- A decision is something the group agreed on. If unsure whether it was agreed, make it an \
+open question or leave it out.
+- An action item is a task someone agreed to do. Its owner is the person who agreed to do it, \
+even when someone else asked for it.
+- Write every item as one short English sentence in your own words. Never paste transcript lines.
+- `at` is the time of the transcript line the item comes from, copied exactly as hh:mm:ss.
+- `by`, `owner` and `name` are speaker names copied exactly from the transcript.
+
+Return only this JSON object; use empty lists when a section has nothing:
+{"tldr": "2-3 sentences: what the meeting was about and its outcome",
+ "decisions": [{"text": "...", "by": "...", "at": "hh:mm:ss"}],
+ "action_items": [{"owner": "...", "task": "...", "due": "" , "at": "hh:mm:ss"}],
+ "open_questions": [{"text": "...", "by": "...", "at": "hh:mm:ss"}],
+ "who_said_what": [{"name": "...", "summary": "what they said or did, one sentence"}]}"""
+
+CLOUD_MERGE_SYSTEM = """\
+You merge meeting notes. The input is JSON notes for consecutive parts of one meeting, in order, \
+each in this shape: {"tldr", "decisions", "action_items", "open_questions", "who_said_what"}. \
+Return one JSON object in the same shape for the whole meeting:
+- tldr: 2-3 sentences for the whole meeting.
+- Combine items that say the same thing; keep the earliest `at`. Drop an open question a later \
+part answers.
+- who_said_what: one entry per person, combining their parts.
+- Never add an item, owner, date or time that is not in the input. Copy `at`, `by`, `owner` and \
+`name` values exactly."""
+
+# Groq's free tier allows 7000 input tokens a minute for qwen3.8-27b, and Hinglish in Latin
+# script measured about 2.3 characters per token, so a part stays near 4500 tokens.
+CLOUD_PART_CHARS = 10_000
+
+JsonChatFn = Callable[[list[dict], bool], dict]  # (messages, think) -> parsed JSON reply
+
+
+def _s(value: object) -> str:
+    return " ".join(str(value).split()) if isinstance(value, str | int | float) else ""
+
+
+def _items(reply: dict, key: str) -> list[dict]:
+    value = reply.get(key)
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def render_cloud_notes(reply: dict, names: set[str]) -> str:
+    """The cloud reply as notes Markdown in the local notes' format. Items without their
+    required fields are dropped; clean_notes then drops any whose cited time is not real."""
+    def at(item: dict) -> str:
+        # Only a well-formed time counts as a citation; clean_notes then checks it is real.
+        t = f"[{_s(item.get('at')).strip('[]')}]"
+        return f" {t}" if _TS.fullmatch(t) else ""
+
+    def by(item: dict, key: str) -> str:
+        who = _s(item.get(key))
+        return f" — {who}" if who in names else ""
+
+    lines = ["## TL;DR", _s(reply.get("tldr")), "", "## Decisions"]
+    lines += [f"- {_s(d['text'])}{by(d, 'by')}{at(d)}" for d in _items(reply, "decisions") if _s(d.get("text")) and at(d)]
+    lines += ["", "## Action items"]
+    for a in _items(reply, "action_items"):
+        task, owner, due = _s(a.get("task")), _s(a.get("owner")), _s(a.get("due"))
+        owner = owner if owner in names else ""
+        if task and at(a):
+            lines.append(f"- {owner + ': ' if owner else ''}{task}{f' (due {due})' if due else ''}{at(a)}")
+    lines += ["", "## Open questions"]
+    lines += [f"- {_s(q['text'])}{by(q, 'by')}{at(q)}" for q in _items(reply, "open_questions") if _s(q.get("text")) and at(q)]
+    lines += ["", "## Who said what"]
+    for w in _items(reply, "who_said_what"):
+        name, summary = _s(w.get("name")), _s(w.get("summary"))
+        if name in names and summary:
+            lines.append(f"- {name}: {summary}")
+    return "\n".join(lines)
+
+
+def cloud_notes(
+    chat_json: JsonChatFn,
+    kind: str,
+    segments: list[Segment],
+    speakers: dict[str, Speaker],
+    marks: list[Mark],
+    title: str,
+    think: bool,
+) -> Notes:
+    """Notes over the whole transcript. Live notes need no previous notes: each call sees
+    everything. A transcript over CLOUD_PART_CHARS is split into parts, each part's notes come
+    from its own call, and one merge call combines the parts' JSON."""
+    upto = max((s.t1 for s in segments), default=0.0)
+    transcript = format_transcript(segments, speakers, original=True)
+    if not transcript:
+        return _empty_notes(kind)
+    head = [f"Meeting title: {title or 'Untitled'}"]
+    marks_text = _marks_text(marks)
+    if marks_text:
+        head.append(marks_text)
+    parts = _split_parts(transcript, CLOUD_PART_CHARS)
+
+    def ask(system: str, user: str, think: bool) -> dict:
+        return chat_json([{"role": "system", "content": system}, {"role": "user", "content": user}], think)
+
+    if len(parts) == 1:
+        reply = ask(CLOUD_SYSTEM, "\n\n".join([*head, f"Transcript:\n{transcript}"]), think)
+    else:
+        # Thinking is kept for the merge, as in the local map/reduce.
+        part_replies = [
+            ask(CLOUD_SYSTEM, "\n\n".join([*head, f"Transcript, part {i} of {len(parts)}:\n{part}"]), False)
+            for i, part in enumerate(parts, 1)
+        ]
+        reply = ask(CLOUD_MERGE_SYSTEM, json.dumps({"parts": part_replies}, ensure_ascii=False), think)
+    names = {sp.name for sp in speakers.values()} | {s.speaker_id for s in segments if s.speaker_id not in speakers}
+    markdown = render_cloud_notes(reply, names)
+    return Notes(kind=kind, markdown=clean_notes(markdown, segments, speakers), generated_at=time.time(), upto_t=upto)
 
 
 def rename_in_notes(notes: Notes, old: str, new: str) -> Notes:

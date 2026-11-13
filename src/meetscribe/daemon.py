@@ -864,17 +864,43 @@ class _LlmSummarizer:
         self._cfg = cfg
         self._summarize = summarize
         self._server = llm.LlamaServer(cfg.llm, cfg.log_path)
+        self._cloud = None
+        if cfg.notes.backend == "groq":
+            from meetscribe import groq
+
+            self._cloud = groq.GroqChat(cfg.notes.groq_model)
 
     def _chat(self, messages: list[dict], think: bool) -> str:
         return self._server.chat(messages, think)
 
+    def _cloud_notes(
+        self, kind: str, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str, think: bool
+    ) -> Notes | None:
+        """Notes from the cloud model, or None (logged) so the caller uses the local model."""
+        if self._cloud is None:
+            return None
+        from meetscribe import groq
+
+        try:
+            notes = self._summarize.cloud_notes(self._cloud.chat_json, kind, segments, speakers, marks, title, think)
+        except groq.GroqUnavailable as e:
+            log.warning("cloud notes unavailable, using the local model: %s", e)
+            return None
+        return dataclasses.replace(notes, model=f"groq:{self._cloud.model}")
+
     def live(self, segments: list[Segment], speakers: dict[str, Speaker], previous: Notes | None) -> Notes:
+        cloud = self._cloud_notes("live", segments, speakers, [], "", think=self._cfg.notes.live_think)
+        if cloud is not None:
+            return cloud
         notes = self._summarize.live_notes(
             self._chat, segments, speakers, previous, think=self._cfg.notes.live_think
         )
         return dataclasses.replace(notes, model=notes.model or self._server.model_name)
 
     def final(self, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str) -> Notes:
+        cloud = self._cloud_notes("final", segments, speakers, marks, title, think=self._cfg.notes.final_think)
+        if cloud is not None:
+            return cloud
         notes = self._summarize.final_notes(
             self._chat, segments, speakers, marks, title, think=self._cfg.notes.final_think
         )

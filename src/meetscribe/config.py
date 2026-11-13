@@ -95,6 +95,12 @@ class NotesConfig:
     live_interval_s: float = 180.0
     live_think: bool = False
     final_think: bool = True
+    # "groq": notes from groq_model on api.groq.com. Sends transcript text (never audio) off
+    # the machine; falls back to the local model when there is no key or the call fails.
+    # "local": notes from the llm section's model only.
+    backend: str = "groq"
+    # qwen/qwen3.6-27b was shut down 2026-09-14; Groq names 3.8 its successor (voisu uses it too).
+    groq_model: str = "qwen/qwen3.8-27b"
 
 
 @dataclass
