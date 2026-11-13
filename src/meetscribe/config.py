@@ -43,15 +43,21 @@ class SttConfig:
     model: str = str(MODELS / "whisper-large-v3-turbo")
     device: str = "cuda"
     compute_type: str = "float16"
-    # "auto" detects per segment (needed for Hinglish); or force "en" / "hi".
-    language: str = "auto"
-    # With "auto", detection only picks among these. Unrestricted detection on short Hinglish
-    # clips returned Urdu, Spanish, Portuguese, Korean... (25 languages in one real meeting).
-    # Empty = any language.
+    # "hi" with the romanized `initial_prompt` below is the Hinglish mode: Whisper writes Hindi
+    # in Latin script and English as English. On the 2026-11-12 meeting this turned unreadable
+    # Devanagari into readable text; detecting the language per chunk ("auto") picked wrong on
+    # over half of the chunks. Use "en" for English-only meetings.
+    language: str = "hi"
+    # Only used with language = "auto": detection picks among these. Empty = any language.
     languages: list[str] = field(default_factory=lambda: ["en", "hi"])
     beam_size: int = 5
-    # Optional decoding prompt, e.g. a line of Romanized Hinglish to bias the script.
-    initial_prompt: str = ""
+    # Shown to Whisper before every chunk as if it were the preceding transcript, so it sets
+    # the script and style. Keep it unlike real speech openers: a chunk that repeats part of
+    # it is dropped as an echo (stt.echoes_prompt). "" disables it.
+    initial_prompt: str = (
+        "Toh maine kal raat build deploy kar diya tha, lekin server pe error aa raha hai. "
+        "Pehle terminal kholo, command paste karke enter press karo, phir screen share kar dena."
+    )
     # Names, products and jargon said in your meetings. Whisper is biased toward these
     # spellings, and the English pass keeps them as written.
     keyterms: list[str] = field(default_factory=list)

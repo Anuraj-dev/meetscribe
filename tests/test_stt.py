@@ -13,7 +13,7 @@ import pytest
 import soundfile as sf
 
 from meetscribe.config import Config
-from meetscribe.stt import filter_text
+from meetscribe.stt import echoes_prompt, filter_text
 
 FIXTURES = Path(__file__).parent / "fixtures"
 SR = 16000
@@ -103,3 +103,13 @@ def test_pick_language_only_chooses_allowed_languages():
 
     assert pick_language({"ur": 0.6, "hi": 0.3, "en": 0.1}, ["en", "hi"]) == "hi"
     assert pick_language({"es": 0.9}, ["en", "hi"]) == "en"  # nothing allowed scored: first one
+
+
+def test_echoes_prompt_flags_a_run_copied_from_the_prompt():
+    prompt = "Pehle terminal kholo, command paste karke enter press karo, phir screen share kar dena."
+    assert echoes_prompt("Paste karke enter press karo.", prompt)
+    assert echoes_prompt("haan, phir SCREEN share kar dena", prompt)
+    # Three shared words are ordinary speech, and so is the same vocabulary in another order.
+    assert not echoes_prompt("Enter press karo.", prompt)
+    assert not echoes_prompt("command terminal mein paste karo, enter karo", prompt)
+    assert not echoes_prompt("", prompt)

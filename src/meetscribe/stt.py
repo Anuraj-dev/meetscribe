@@ -64,6 +64,18 @@ def filter_text(
     return text
 
 
+ECHO_WORDS = 4  # this many consecutive prompt words in the output means Whisper copied the prompt
+
+
+def echoes_prompt(text: str, prompt: str) -> bool:
+    """True when `text` repeats a run of ECHO_WORDS words from the decoding prompt. On unclear
+    or very short audio Whisper continues the prompt instead of transcribing."""
+    words, source = _normalise(text).split(), f" {_normalise(prompt)} "
+    return any(
+        f" {' '.join(words[i : i + ECHO_WORDS])} " in source for i in range(len(words) - ECHO_WORDS + 1)
+    )
+
+
 def pick_language(probs: dict[str, float], allowed: list[str]) -> str:
     """The most likely allowed language; ties and all-zero go to the first allowed one."""
     return max(allowed, key=lambda lang: (probs.get(lang, 0.0), -allowed.index(lang)))
@@ -117,7 +129,7 @@ class Transcriber:
         else:
             no_speech, avg_logprob, compression = 1.0, float("-inf"), 0.0
         rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) if samples.size else 0.0
-        kept = filter_text(
+        kept = "" if cfg.initial_prompt and echoes_prompt(text, cfg.initial_prompt) else filter_text(
             text,
             rms=rms,
             duration_s=len(samples) / SAMPLE_RATE,
