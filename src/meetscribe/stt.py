@@ -55,6 +55,9 @@ def filter_text(
     Whisper's no_speech_prob is 0.0 on pure silence for " Thank you.", so the stock
     thresholds alone do not catch it: the blocklist needs an RMS or short-chunk check too.
     """
+    # The Oriserve Hinglish fine-tunes print "nan" (an empty training label) on noise.
+    if _normalise(text) == "nan":
+        return ""
     if _normalise(text) in HALLUCINATIONS and (rms < SILENCE_RMS or duration_s < SHORT_CHUNK_S):
         return ""
     if no_speech_prob > NO_SPEECH_MAX and avg_logprob < LOGPROB_MIN:

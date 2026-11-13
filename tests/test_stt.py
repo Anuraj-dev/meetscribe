@@ -51,6 +51,12 @@ def test_filter_drops_repetition_loops():
     assert _keep("normal sentence here", compression_ratio=2.0) == "normal sentence here"
 
 
+def test_filter_drops_the_fine_tunes_nan_placeholder():
+    assert _keep("nan", duration_s=6.0) == ""
+    assert _keep(" nan.", duration_s=6.0) == ""
+    assert _keep("nan bhi bola", duration_s=6.0) == "nan bhi bola"
+
+
 def _words(text: str) -> Counter:
     return Counter(re.findall(r"[a-z']+", text.lower()))
 

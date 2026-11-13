@@ -40,24 +40,27 @@ class VadConfig:
 
 @dataclass
 class SttConfig:
-    model: str = str(MODELS / "whisper-large-v3-turbo")
+    # Oriserve Whisper-Hindi2Hinglish-Prime (large-v3 fine-tuned to write Hinglish in Latin
+    # script), CTranslate2 build from Hub84/faster-whisper-hinglish-prime. On the 2026-11-12
+    # meeting it gave Roman Hinglish on every window at 19x real time; stock large-v3-turbo with
+    # a romanized prompt still wrote Devanagari on 77 of 366 windows.
+    model: str = str(MODELS / "whisper-hinglish-prime")
     device: str = "cuda"
     compute_type: str = "float16"
-    # "hi" with the romanized `initial_prompt` below is the Hinglish mode: Whisper writes Hindi
-    # in Latin script and English as English. On the 2026-11-12 meeting this turned unreadable
-    # Devanagari into readable text; detecting the language per chunk ("auto") picked wrong on
-    # over half of the chunks. Use "en" for English-only meetings.
-    language: str = "hi"
+    # The Hinglish fine-tunes are trained with the English language token, so "en" is their
+    # Hinglish mode. For stock Whisper, "hi" plus a romanized `initial_prompt` is the closest
+    # equivalent. Detecting the language per chunk ("auto") picked wrong on over half the chunks.
+    language: str = "en"
     # Only used with language = "auto": detection picks among these. Empty = any language.
     languages: list[str] = field(default_factory=lambda: ["en", "hi"])
     beam_size: int = 5
     # Shown to Whisper before every chunk as if it were the preceding transcript, so it sets
     # the script and style. Keep it unlike real speech openers: a chunk that repeats part of
-    # it is dropped as an echo (stt.echoes_prompt). "" disables it.
-    initial_prompt: str = (
-        "Toh maine kal raat build deploy kar diya tha, lekin server pe error aa raha hai. "
-        "Pehle terminal kholo, command paste karke enter press karo, phir screen share kar dena."
-    )
+    # it is dropped as an echo (stt.echoes_prompt). "" disables it. Off by default: the
+    # Hinglish fine-tunes already write Roman script, and a prompt made Apex loop. For stock
+    # Whisper with language = "hi", use e.g. "Toh maine kal raat build deploy kar diya tha,
+    # lekin server pe error aa raha hai. Pehle terminal kholo, command paste karke enter press karo."
+    initial_prompt: str = ""
     # Names, products and jargon said in your meetings. Whisper is biased toward these
     # spellings, and the English pass keeps them as written.
     keyterms: list[str] = field(default_factory=list)
