@@ -1,0 +1,36 @@
+[project]
+name = "meetscribe"
+version = "0.1.0"
+description = "Local meeting transcriber and note-taker: live Whisper transcript, per-speaker names, MiniCPM notes."
+readme = "README.md"
+authors = [
+    { name = "Anuraj Jit Saikia", email = "rajasaikia1644@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "httpx>=0.28.1",
+    "numpy>=2.5.4",
+    "nvidia-cublas-cu12>=12.9.3.13",
+    "nvidia-cudnn-cu12==9.*",
+    "sherpa-onnx>=2.0.1",
+    "soundfile>=0.14.0",
+    "textual>=8.2.8",
+]
+
+[project.scripts]
+meetscribe = "meetscribe.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.10,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyarrow>=26.0.1",
+    "pytest>=9.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["gpu: needs the CUDA GPU and downloaded models (deselect with -m 'not gpu')"]

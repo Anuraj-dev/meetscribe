@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "id": "raja.meetscribe",
+  "name": "Meetscribe",
+  "version": "0.1.0",
+  "author": "Raja",
+  "license": "MIT",
+  "description": "Shows the meetscribe daemon in the Omarchy bar: recording state, elapsed time, live transcript and notes, with start, stop, mark and summarize controls.",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "bar/BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Meetscribe",
+    "description": "Recording state and elapsed time for the meetscribe daemon. Click for live transcript and controls.",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "barDisplay": "Icon + timer",
+      "hideWhenIdle": false,
+      "command": "meetscribe"
+    },
+    "schema": [
+      {
+        "key": "barDisplay",
+        "type": "enum",
+        "label": "Bar display",
+        "options": ["Icon + timer", "Icon only"],
+        "defaultValue": "Icon + timer",
+        "description": "Choose whether the elapsed time shows next to the icon. Hover always shows the status."
+      },
+      {
+        "key": "hideWhenIdle",
+        "type": "boolean",
+        "label": "Hide when idle",
+        "defaultValue": false,
+        "description": "Hide the widget when no meeting is running. This also hides it when the daemon is not running."
+      },
+      {
+        "key": "command",
+        "type": "string",
+        "label": "meetscribe command",
+        "defaultValue": "meetscribe",
+        "description": "Executable name or absolute path. Used for start, stop, mark and summarize."
+      }
+    ]
+  }
+}

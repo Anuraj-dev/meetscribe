@@ -1,6 +1,6 @@
 # meetscribe plan
 
-Status: planning, 2026-11-12. No app code yet.
+Status: building v1 (2026-11-12). Interfaces: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Goal
 
@@ -121,8 +121,19 @@ llama-server's OpenAI-compatible API, and ffmpeg as a subprocess.
   closely match an "Others" segment at the same time.
 - **Consent.** Tell participants you're recording/transcribing where that's required.
 
-## Open questions for Raja
+## Decisions (2026-11-12)
 
-1. Languages: English only, or Hindi/Hinglish too?
-2. Are "You vs Others" labels enough, or do you need per-person speakers (diarization)?
-3. Is the name `meetscribe` fine?
+- Languages: English and Hinglish in, English notes out. STT language is `auto`.
+- Speakers: you are named from `me_name` (default: your username, capitalized).
+  Other voices are split per person with TitaNet-small embeddings. Rename them in
+  the TUI and, if you like, remember the voice, so known people are named
+  automatically next time.
+- LLM: **MiniCPM5-2B** is the default. In the M0 test on a Hinglish snippet,
+  MiniCPM5-1B missed an action item and garbled the decisions. It also failed strict
+  JSON schemas and broke with thinking on. The 2B with thinking got everything
+  right in 5.8 s. The 1B is still a config option (`llm.model`).
+- STT: faster-whisper large-v3-turbo fp16 on the GPU runs at ~17x real time.
+  CTranslate2 4.9 works on the RTX 5050 (sm_120).
+- Recording lives in a daemon, so the Omarchy bar plugin works with no TUI open.
+- Plugin: `raja.meetscribe`, an Omarchy shell (Quickshell) bar widget plus a
+  quick-controls panel.

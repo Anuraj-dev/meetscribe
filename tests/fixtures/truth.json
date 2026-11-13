@@ -1,0 +1,90 @@
+{
+ "sample_rate": 16000,
+ "duration_s": 76.54,
+ "segments": [
+  {
+   "t0": 0.0,
+   "t1": 8.46,
+   "track": "others",
+   "speaker": "S1",
+   "text": "ALSO A POPULAR CONTRIVANCE WHEREBY LOVE MAKING MAY BE SUSPENDED BUT NOT STOPPED DURING THE PICNIC SEASON"
+  },
+  {
+   "t0": 9.26,
+   "t1": 15.39,
+   "track": "others",
+   "speaker": "S2",
+   "text": "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
+  },
+  {
+   "t0": 16.19,
+   "t1": 22.11,
+   "track": "others",
+   "speaker": "S1",
+   "text": "HARANGUE THE TIRESOME PRODUCT OF A TIRELESS TONGUE"
+  },
+  {
+   "t0": 22.91,
+   "t1": 31.23,
+   "track": "others",
+   "speaker": "S3",
+   "text": "HOW CHEERFULLY HE SEEMS TO GRIN HOW NEATLY SPREAD HIS CLAWS AND WELCOME LITTLE FISHES IN WITH GENTLY SMILING JAWS"
+  },
+  {
+   "t0": 32.03,
+   "t1": 36.94,
+   "track": "me",
+   "speaker": "S0",
+   "text": "HE BEGAN A CONFUSED COMPLAINT AGAINST THE WIZARD WHO HAD VANISHED BEHIND THE CURTAIN ON THE LEFT"
+  },
+  {
+   "t0": 37.73,
+   "t1": 42.8,
+   "track": "others",
+   "speaker": "S2",
+   "text": "A BRISK WIND HAD COME UP AND WAS DRIVING PUFFY WHITE CLOUDS ACROSS THE SKY"
+  },
+  {
+   "t0": 43.6,
+   "t1": 48.47,
+   "track": "others",
+   "speaker": "S3",
+   "text": "NO I'VE MADE UP MY MIND ABOUT IT IF I'M MABEL I'LL STAY DOWN HERE"
+  },
+  {
+   "t0": 49.27,
+   "t1": 53.69,
+   "track": "others",
+   "speaker": "S1",
+   "text": "ANGOR PAIN PAINFUL TO HEAR"
+  },
+  {
+   "t0": 54.48,
+   "t1": 58.8,
+   "track": "me",
+   "speaker": "S0",
+   "text": "HE WAS LIKE UNTO MY FATHER IN A WAY AND YET WAS NOT MY FATHER"
+  },
+  {
+   "t0": 59.6,
+   "t1": 63.83,
+   "track": "others",
+   "speaker": "S2",
+   "text": "JUST SMELL THE WILD ROSES THEY ARE ALWAYS SO SPICY AFTER A RAIN"
+  },
+  {
+   "t0": 64.62,
+   "t1": 69.87,
+   "track": "others",
+   "speaker": "S3",
+   "text": "IT'LL BE NO USE THEIR PUTTING THEIR HEADS DOWN AND SAYING COME UP AGAIN DEAR"
+  },
+  {
+   "t0": 70.67,
+   "t1": 75.74,
+   "track": "me",
+   "speaker": "S0",
+   "text": "THIS WAS SO SWEET A LADY SIR AND IN SOME MANNER I DO THINK SHE DIED"
+  }
+ ]
+}
