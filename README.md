@@ -144,3 +144,7 @@ Audio never leaves the machine. With the default `groq` backend, the transcript 
 - [Architecture](docs/ARCHITECTURE.md). The process layout, files on disk and module contracts.
 - [Plan](docs/PLAN.md). Goals, machine facts, milestones and risks for v1.
 - [Omarchy plugin](plugin/raja.meetscribe/README.md). Bar states, panel keys and how to link the plugin into Omarchy.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
