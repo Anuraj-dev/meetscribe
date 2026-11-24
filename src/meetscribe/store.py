@@ -36,6 +36,20 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
+def _append_line(path: Path, obj: dict) -> None:
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with path.open("a+b") as f:
+        # A crash can leave a torn last line with no newline. Start on a fresh line,
+        # so this record is not glued onto the torn one and lost with it.
+        f.seek(0, os.SEEK_END)
+        if f.tell() > 0:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                f.write(b"\n")
+        f.write(line.encode("utf-8"))
+        f.flush()
+
+
 def _slug(title: str, limit: int = 40) -> str:
     # ASCII only. A Hindi-only title yields "" and the id is just the timestamp.
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:limit].rstrip("-")
@@ -58,17 +72,11 @@ class MeetingDir:
         return d
 
     def append_segment(self, seg: Segment) -> None:
-        line = json.dumps(seg.to_dict(), ensure_ascii=False) + "\n"
-        with (self.path / "transcript.jsonl").open("a+b") as f:
-            # A crash can leave a torn last line with no newline. Start on a fresh line,
-            # so this segment is not glued onto the torn one and lost with it.
-            f.seek(0, os.SEEK_END)
-            if f.tell() > 0:
-                f.seek(-1, os.SEEK_END)
-                if f.read(1) != b"\n":
-                    f.write(b"\n")
-            f.write(line.encode("utf-8"))
-            f.flush()
+        _append_line(self.path / "transcript.jsonl", seg.to_dict())
+
+    def append_screen_event(self, record: dict) -> None:
+        """One browser-extension report as received by the daemon (see meet.py)."""
+        _append_line(self.path / "screen_events.jsonl", record)
 
     def segments(self) -> list[Segment]:
         return self._read_segments(self.path / "transcript.jsonl")

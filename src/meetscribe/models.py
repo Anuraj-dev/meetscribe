@@ -15,6 +15,9 @@ NotesKind = Literal["live", "final"]
 
 ME_SPEAKER_ID = "me"
 
+# One decoded word: (t0, t1, text), times in meeting seconds like a Segment's.
+Word = tuple[float, float, str]
+
 
 @dataclass
 class Segment:
@@ -28,6 +31,8 @@ class Segment:
     # Set by the end-of-meeting English pass: "" means filler, None means not translated yet.
     text_en: str | None = None
     untranslated: bool = False  # the English pass failed; text_en is the original text
+    # Word timings from the decoder. Empty for meetings recorded before words were kept.
+    words: list[Word] = field(default_factory=list)
 
     @property
     def english(self) -> str:
@@ -42,6 +47,7 @@ class Segment:
         return cls(
             **{k: d.get(k) for k in ("id", "t0", "t1", "track", "speaker_id", "text", "lang", "text_en")},
             untranslated=bool(d.get("untranslated", False)),
+            words=[(float(w[0]), float(w[1]), str(w[2])) for w in d.get("words") or []],
         )
 
 
@@ -85,6 +91,9 @@ class MeetingMeta:
     stt_model: str = ""
     llm_model: str = ""
     error: str | None = None
+    # [t0, t1] of mic speech dropped because Meet said the mic was muted, in mic seconds.
+    # Anything that decodes the saved mic audio again must skip these.
+    muted_spans: list[list[float]] = field(default_factory=list)
 
     @property
     def duration_s(self) -> float | None:
@@ -109,6 +118,7 @@ class MeetingMeta:
             stt_model=d.get("stt_model", ""),
             llm_model=d.get("llm_model", ""),
             error=d.get("error"),
+            muted_spans=[[float(a), float(b)] for a, b in d.get("muted_spans", [])],
         )
 
 
@@ -121,6 +131,9 @@ class Notes:
     generated_at: float  # unix epoch seconds
     model: str = ""
     upto_t: float = 0.0  # transcript time covered by these notes
+    # The last segment id live notes have seen. Live segments commit out of time order (a
+    # remote window can close after a later "me" line), so the live cursor is the id, not t.
+    upto_id: int = 0
 
     @property
     def tldr(self) -> str:
@@ -152,6 +165,7 @@ class Notes:
             generated_at=d["generated_at"],
             model=d.get("model", ""),
             upto_t=d.get("upto_t", 0.0),
+            upto_id=d.get("upto_id", 0),
         )
 
 

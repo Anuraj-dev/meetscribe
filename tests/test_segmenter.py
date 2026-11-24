@@ -68,3 +68,19 @@ def test_feed_after_flush_is_an_error():
     seg.flush()
     with pytest.raises(RuntimeError):
         seg.feed(np.zeros(512, dtype=np.float32))
+
+
+
+def test_in_speech_holds_through_each_chunk_and_drops_soon_after_it():
+    # The windower only counts audio as a pause while this is False.
+    audio, _ = sf.read(FIXTURES / "others.ogg", dtype="float32")
+    seg = Segmenter(CFG.vad, "others")
+    chunks, state = [], []
+    for i in range(0, len(audio), 1600):
+        chunks += seg.feed(audio[i : i + 1600])
+        state.append(((i + 1600) / 16000, seg.in_speech))
+    assert chunks
+    for at, on in state:
+        inside = any(c.t0 + 0.6 <= at <= c.t1 for c in chunks)
+        near = any(c.t0 - 0.2 <= at <= c.t1 + 0.8 for c in chunks)  # VAD start and end lag
+        assert on if inside else (not on or near), at

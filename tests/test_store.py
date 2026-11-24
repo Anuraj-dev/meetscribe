@@ -93,6 +93,22 @@ def test_append_then_read_segments_in_order(store):
     assert got[1].text == "line separator"
 
 
+def test_word_timings_round_trip_and_old_lines_without_them_still_load(store):
+    md = store.create_meeting("t", _ts(2026, 11, 12, 10, 0), "Raja")
+    seg = _seg(1, 3.0, "haan bilkul")
+    seg.words = [(3.0, 3.4, "haan"), (3.5, 4.1, "bilkul")]
+    md.append_segment(seg)
+    with (md.path / "transcript.jsonl").open("a", encoding="utf-8") as f:
+        # A line written before word timings were kept.
+        f.write('{"id": 2, "t0": 6.0, "t1": 8.0, "track": "me", "speaker_id": "me", "text": "old", "lang": "en"}\n')
+
+    got = md.segments()
+
+    assert json.loads((md.path / "transcript.jsonl").read_text().splitlines()[0])["words"][0] == [3.0, 3.4, "haan"]
+    assert got[0].words == [(3.0, 3.4, "haan"), (3.5, 4.1, "bilkul")]
+    assert got[1].text == "old" and got[1].words == []
+
+
 def test_torn_last_line_is_skipped_and_next_append_survives(store):
     md = store.create_meeting("t", _ts(2026, 11, 12, 10, 0), "Raja")
     md.append_segment(_seg(0, 0.0))
@@ -103,6 +119,16 @@ def test_torn_last_line_is_skipped_and_next_append_survives(store):
     md.append_segment(_seg(2, 6.0))
 
     assert [s.id for s in md.segments()] == [0, 2]
+
+
+def test_screen_events_append_to_their_own_jsonl(store):
+    md = store.create_meeting("t", _ts(2026, 11, 12, 10, 0), "Raja")
+    md.append_screen_event({"t": 0.0, "received_at": 1.5, "event": {"type": "meet_state", "muted": True}})
+    md.append_screen_event({"t": 2.0, "received_at": 3.5, "event": {"type": "meet_state", "muted": False}})
+
+    lines = (md.path / "screen_events.jsonl").read_text().splitlines()
+    assert [json.loads(line)["event"]["muted"] for line in lines] == [True, False]
+    assert md.segments() == []  # the transcript is a separate file
 
 
 def test_notes_round_trip_for_both_kinds_and_use_expected_files(store):

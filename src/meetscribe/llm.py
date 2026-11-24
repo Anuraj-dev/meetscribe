@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 
 from meetscribe.config import LlmConfig
+from meetscribe.timing import log_stage
 
 ChatFn = Callable[[list[dict], bool], str]  # (messages, think) -> assistant text
 
@@ -143,7 +144,8 @@ class LlamaServer:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,  # a Ctrl-C meant for the daemon's terminal is not for it
             )
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+        deadline = started + timeout
         while time.monotonic() < deadline:
             # Check the process first: if it died (e.g. port taken), don't mistake another
             # process's healthy server for ours.
@@ -152,6 +154,7 @@ class LlamaServer:
                 self._proc = None
                 raise RuntimeError(f"llama-server exited with code {code}; see {self.log_path}")
             if _healthy(self.base_url):
+                log_stage("llm.start", time.monotonic() - started, model=self.model_name)
                 return self.base_url
             time.sleep(0.5)
         self.stop()

@@ -230,9 +230,23 @@ def test_live_incremental_sends_previous_notes_and_only_new_segments():
     assert "same headings" in user
 
 
+def test_live_cursor_is_the_segment_id_so_a_late_window_is_not_skipped():
+    # The remote window over 3-8 s closed after the "me" line at 10-12 s was committed.
+    first = [seg(1, 0.0, 2.0, "me", "Designs are ready."), seg(2, 10.0, 12.0, "me", "Any blockers?")]
+    prev = live_notes(FakeChat(), first, SPEAKERS, previous=None)
+    assert prev.upto_id == 2 and prev.upto_t == 12.0
+
+    late = first + [seg(3, 3.0, 8.0, "s1", "Ship it on Friday.")]
+    chat = FakeChat()
+    notes = live_notes(chat, late, SPEAKERS, previous=prev)
+    new_part = chat.calls[0][0][-1]["content"].split("New transcript since then:\n", 1)[1]
+    assert new_part.split("\n\n")[0] == "[00:00:03] Priya: Ship it on Friday."
+    assert notes.upto_id == 3 and notes.upto_t == 12.0
+
+
 def test_live_with_nothing_new_makes_no_call():
-    segs = [seg(0, 2.0, 5.0, "me", "x")]
-    prev = Notes(kind="live", markdown=EXAMPLE_NOTES, generated_at=0.0, upto_t=5.0)
+    segs = [seg(1, 2.0, 5.0, "me", "x")]
+    prev = Notes(kind="live", markdown=EXAMPLE_NOTES, generated_at=0.0, upto_t=5.0, upto_id=1)
     chat = FakeChat()
     assert live_notes(chat, segs, SPEAKERS, previous=prev) is prev
     assert chat.calls == []
@@ -470,6 +484,24 @@ def test_cloud_notes_unknown_attribution_is_left_off_not_kept():
     chat = FakeJsonChat({"tldr": "x", "decisions": [{"text": "Ship it.", "by": "Bob", "at": "00:00:21"}]})
     md = cloud_notes(chat, "live", CLOUD_SEGS, SPEAKERS, [], "", think=False).markdown
     assert section(md, "Decisions") == "- Ship it. [00:00:21]\n"
+
+
+def test_cloud_notes_without_a_tldr_are_refused_so_local_notes_take_over():
+    from meetscribe.summarize import UnusableReply, cloud_notes
+
+    with pytest.raises(UnusableReply):
+        cloud_notes(FakeJsonChat({}), "live", CLOUD_SEGS, SPEAKERS, [], "", think=False)
+
+
+def test_cloud_notes_refuse_an_empty_part_or_a_none_tldr(monkeypatch):
+    from meetscribe import summarize
+
+    with pytest.raises(summarize.UnusableReply):
+        summarize.cloud_notes(FakeJsonChat({"tldr": "None."}), "live", CLOUD_SEGS, SPEAKERS, [], "", think=False)
+    monkeypatch.setattr(summarize, "CLOUD_PART_CHARS", 60)
+    replies = iter([{"tldr": "part one"}, {}, {"tldr": "Whole meeting."}])
+    with pytest.raises(summarize.UnusableReply):
+        summarize.cloud_notes(lambda m, t: next(replies), "final", CLOUD_SEGS, SPEAKERS, [], "", think=True)
 
 
 def test_cloud_notes_empty_meeting_makes_no_call():

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
-from dataclasses import dataclass
+import zlib
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -35,6 +37,9 @@ class SttResult:
     lang: str | None
     avg_logprob: float
     no_speech_prob: float
+    # (t0, t1, text) per word, seconds from the start of the decoded samples. Empty when
+    # the text was dropped.
+    words: list[tuple[float, float, str]] = field(default_factory=list)
 
 
 def _normalise(text: str) -> str:
@@ -57,6 +62,8 @@ def filter_text(
     """
     # The Oriserve Hinglish fine-tunes print "nan" (an empty training label) on noise.
     if _normalise(text) == "nan":
+        return ""
+    if not any(c.isalnum() for c in text):  # punctuation alone is never speech
         return ""
     if _normalise(text) in HALLUCINATIONS and (rms < SILENCE_RMS or duration_s < SHORT_CHUNK_S):
         return ""
@@ -121,23 +128,81 @@ class Transcriber:
             vad_filter=False,  # the Segmenter already did VAD
             initial_prompt=cfg.initial_prompt or None,
             hotwords=" ".join(cfg.keyterms) or None,
+            word_timestamps=True,
         )
         segs = list(segments)
-        text = " ".join(s.text.strip() for s in segs).strip()
+        # Each faster-whisper segment is filtered alone, so one loop or hallucination drops
+        # only its own words, not the whole window. A loop can also come out as the same
+        # short phrase in many segments: when a segment's shared (per-generation) ratio says
+        # loop, it is dropped if it repeats a phrase already kept from this decode.
+        kept: set[str] = set()
+        words = []
+        for s in segs:
+            key = _normalise(" ".join(w for _, _, w in _words_of(s)))
+            if s.compression_ratio > COMPRESSION_MAX and key in kept:
+                continue
+            if self._keep(s, samples, alone=len(segs) == 1):
+                kept.add(key)
+                words.extend(_words_of(s))
         if segs:
-            # Aggregate conservatively: the worst no-speech and loop signals across segments.
             no_speech = max(s.no_speech_prob for s in segs)
             avg_logprob = sum(s.avg_logprob for s in segs) / len(segs)
-            compression = max(s.compression_ratio for s in segs)
         else:
-            no_speech, avg_logprob, compression = 1.0, float("-inf"), 0.0
-        rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) if samples.size else 0.0
-        kept = "" if cfg.initial_prompt and echoes_prompt(text, cfg.initial_prompt) else filter_text(
-            text,
-            rms=rms,
-            duration_s=len(samples) / SAMPLE_RATE,
-            no_speech_prob=no_speech,
+            no_speech, avg_logprob = 1.0, float("-inf")
+        return SttResult(
+            text=" ".join(w for _, _, w in words),
+            lang=info.language,
             avg_logprob=avg_logprob,
-            compression_ratio=compression,
+            no_speech_prob=no_speech,
+            words=words,
         )
-        return SttResult(text=kept, lang=info.language, avg_logprob=avg_logprob, no_speech_prob=no_speech)
+
+    def _keep(self, seg, samples: np.ndarray, alone: bool) -> bool:
+        """Whether one decoded segment is speech.
+
+        faster-whisper gives every segment of one decode the window's compression ratio,
+        avg_logprob and no_speech_prob, so a loop in one segment would sink its neighbours.
+        The loop and confidence checks use the segment's own text and word probabilities
+        instead; no_speech_prob only exists per decode. The blocklist's RMS comes from the
+        segment's own span, and its short-chunk rule only applies to a segment that is the
+        whole decode: a loud "Thank you" between other speech is speech.
+        """
+        text = " ".join(w for _, _, w in _words_of(seg))
+        prompt = self._cfg.initial_prompt
+        if prompt and echoes_prompt(text, prompt):
+            return False
+        span = samples[max(round(seg.start * SAMPLE_RATE), 0) : round(seg.end * SAMPLE_RATE)]
+        rms = float(np.sqrt(np.mean(np.square(span, dtype=np.float64)))) if span.size else 0.0
+        probs = [p for w in seg.words or [] if (p := getattr(w, "probability", None)) is not None]
+        return bool(
+            filter_text(
+                text,
+                rms=rms,
+                duration_s=seg.end - seg.start if alone else math.inf,
+                no_speech_prob=seg.no_speech_prob,
+                avg_logprob=sum(math.log(max(p, 1e-6)) for p in probs) / len(probs) if probs else seg.avg_logprob,
+                compression_ratio=compression_ratio(text),
+            )
+        )
+
+
+def compression_ratio(text: str) -> float:
+    """gzip ratio of `text`, as faster-whisper computes it: high for a repetition loop."""
+    raw = text.encode("utf-8")
+    return len(raw) / len(zlib.compress(raw)) if raw else 0.0
+
+
+def _words_of(seg) -> list[tuple[float, float, str]]:
+    """(t0, t1, text) per word. A segment without word timings counts as one span."""
+    return [
+        (float(w.start), float(w.end), w.word.strip())
+        for w in (seg.words or [_SegmentWord(seg.start, seg.end, seg.text)])
+        if w.word.strip()
+    ]
+
+
+@dataclass
+class _SegmentWord:
+    start: float
+    end: float
+    word: str

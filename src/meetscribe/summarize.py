@@ -133,10 +133,11 @@ def live_notes(
     previous: Notes | None,
     think: bool = False,
 ) -> Notes:
-    """Update running notes. `segments` is the whole meeting so far; only the part after
-    `previous.upto_t` goes to the model, and timestamps are checked against all of it."""
-    since = previous.upto_t if previous is not None else None
-    new = [s for s in segments if since is None or s.t1 > since]
+    """Update running notes. `segments` is the whole meeting so far; only the segments
+    committed after `previous.upto_id` go to the model, and timestamps are checked against
+    all of it."""
+    since = previous.upto_id if previous is not None else None
+    new = [s for s in segments if since is None or s.id > since]
     if not new:
         return previous or _empty_notes("live")
     transcript = format_transcript(new, speakers)
@@ -149,12 +150,12 @@ def live_notes(
             "Write the full updated notes with the same headings."
         )
     reply = _require(chat(_prompt(user), think))
-    upto = max([since or 0.0] + [s.t1 for s in new])
     return Notes(
         kind="live",
         markdown=clean_notes(reply, segments, speakers),
         generated_at=time.time(),
-        upto_t=upto,
+        upto_t=max(s.t1 for s in segments),
+        upto_id=max(s.id for s in new),
     )
 
 
@@ -357,13 +358,33 @@ def cloud_notes(
     else:
         # Thinking is kept for the merge, as in the local map/reduce.
         part_replies = [
-            ask(CLOUD_SYSTEM, "\n\n".join([*head, f"Transcript, part {i} of {len(parts)}:\n{part}"]), False)
+            _usable(ask(CLOUD_SYSTEM, "\n\n".join([*head, f"Transcript, part {i} of {len(parts)}:\n{part}"]), False))
             for i, part in enumerate(parts, 1)
         ]
         reply = ask(CLOUD_MERGE_SYSTEM, json.dumps({"parts": part_replies}, ensure_ascii=False), think)
+    # Saving an empty reply would also move upto_id past speech that no note covers.
+    _usable(reply)
     names = {sp.name for sp in speakers.values()} | {s.speaker_id for s in segments if s.speaker_id not in speakers}
     markdown = render_cloud_notes(reply, names)
-    return Notes(kind=kind, markdown=clean_notes(markdown, segments, speakers), generated_at=time.time(), upto_t=upto)
+    return Notes(
+        kind=kind,
+        markdown=clean_notes(markdown, segments, speakers),
+        generated_at=time.time(),
+        upto_t=upto,
+        # Covered, so a later local fallback only summarizes what came after.
+        upto_id=max((s.id for s in segments), default=0),
+    )
+
+
+class UnusableReply(ValueError):
+    """The cloud model answered, but with nothing to show; the local model takes over."""
+
+
+def _usable(reply: dict) -> dict:
+    tldr = _s(reply.get("tldr")).strip(" .").lower()
+    if tldr in ("", "none", "n/a", "na"):
+        raise UnusableReply("cloud notes have no TL;DR")
+    return reply
 
 
 def rename_in_notes(notes: Notes, old: str, new: str) -> Notes:

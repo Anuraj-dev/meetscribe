@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from meetscribe import ipc
@@ -257,7 +258,7 @@ def test_mark_summarize_and_remembered_voice(tmp_path):
             await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
 
             reply = await call(cfg, "mark", note="decision")
-            assert reply["t"] == pytest.approx(1.0)
+            assert reply["t"] == pytest.approx(2.0)  # the second of speech, then emit's 1 s pause
 
             await call(cfg, "summarize")  # recording, so this is a live pass
             await until(lambda: world.summarizer.live_calls == [1])
@@ -283,7 +284,7 @@ def test_mark_summarize_and_remembered_voice(tmp_path):
         meta = world.store.dirs[mid1].meta()
         assert meta.speakers["s1"].name == "Priya K"
         assert [m.note for m in meta.marks] == ["decision"]
-        assert meta.marks[0].t == pytest.approx(1.0)
+        assert meta.marks[0].t == pytest.approx(2.0)
 
     run(body())
 
@@ -450,24 +451,31 @@ def test_a_subscriber_that_falls_behind_is_cut_off(tmp_path):
     assert queue.get_nowait() is None
 
 
-def test_finish_refines_translates_and_refine_reruns_from_the_live_transcript(tmp_path):
+def test_stop_relabels_without_whisper_and_refine_re_decodes(tmp_path):
     import dataclasses
 
     from meetscribe.models import Segment, Speaker
+    from meetscribe.window import Decoded, text_of
 
     cfg = make_cfg(tmp_path)
     backends, world = make_backends(tmp_path / "meetings", texts=["एक", "", "दो"])
+    calls_at_relabel: list[int] = []
     refine_inputs: list[list[str]] = []
 
-    def refine(audio_dir: Path, segments: list[Segment], speakers: dict[str, Speaker]):
-        refine_inputs.append([s.text for s in segments])
-        merged = dataclasses.replace(segments[0], t1=segments[-1].t1, text=" ".join(s.text for s in segments))
+    def relabel(decoded: list[Decoded], speakers: dict[str, Speaker]):
+        calls_at_relabel.append(world.transcriber.calls)
+        words = [w for d in decoded if d.track == "others" for w in d.words]
+        merged = Segment(1, words[0][0], words[-1][1], "others", "s1", text_of(words), "hi", words=words)
         return [merged], {"me": speakers["me"], "s1": Speaker("s1", "Speaker 1", "others")}
+
+    def refine(audio_dir: Path, segments: list[Segment], speakers: dict[str, Speaker], muted: list[list[float]]):
+        refine_inputs.append([s.text for s in segments])
+        return segments, speakers
 
     def translate(segments: list[Segment], speakers: dict[str, Speaker]):
         return [dataclasses.replace(s, text_en=f"EN({s.text})") for s in segments]
 
-    backends.refine, backends.translate = refine, translate
+    backends.relabel, backends.refine, backends.translate = relabel, refine, translate
 
     async def body():
         async with serving(cfg, backends_loader(backends)):
@@ -475,20 +483,254 @@ def test_finish_refines_translates_and_refine_reruns_from_the_live_transcript(tm
             rec = world.recorders[0]
             rec.emit("others", voice(1))
             rec.emit("me", voice(0))
-            rec.emit("others", voice(2))
-            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            rec.emit("others", voice(2), pause_s=0)  # still open at stop: the drain decodes it
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
             await call(cfg, "stop")
             await wait_for_state(cfg, settled)
             md = world.store.dirs[mid]
+            # One Whisper call per live window, the drained one included, and none after it.
+            assert world.transcriber.calls == 3
+            assert calls_at_relabel == [3]
+            assert refine_inputs == []
             assert [s.english for s in md.segments()] == ["EN(एक दो)"]
             assert [s.text for s in md.live_segments()] == ["एक", "दो"]
+            assert md.segments()[0].words == [(0.0, 0.1, "एक"), (1.1, 1.2, "दो")]
             assert set(md.meta().speakers) == {"me", "s1"}
-            assert world.summarizer.final_calls == [1]  # notes were made from the refined transcript
+            assert world.summarizer.final_calls == [1]  # notes were made from the relabeled transcript
 
+            # The command is the explicit full pass: it goes to refine, from the live transcript.
             await call(cfg, "refine", meeting_id=mid)
             await until(lambda: len(world.summarizer.final_calls) == 2)
             await wait_for_state(cfg, settled)
-            assert refine_inputs == [["एक", "दो"], ["एक", "दो"]]  # both runs started from the live transcript
-            assert [s.english for s in md.segments()] == ["EN(एक दो)"]
+            assert refine_inputs == [["एक", "दो"]]
+            assert calls_at_relabel == [3]
+
+    run(body())
+
+
+def test_a_window_with_two_voices_commits_one_segment_per_voice(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings", texts=["a b c d"])
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            # Two voices 0.2 s apart share one decode window; each chunk is embedded alone.
+            rec.emit("others", voice(1, n=16000), pause_s=0.2)
+            rec.emit("others", voice(2, n=16000))
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            assert world.transcriber.calls == 1 and world.embedder.calls == 2
+            segs = world.store.dirs[mid].segments()
+            assert [(s.speaker_id, s.text) for s in segs] == [("s1", "a b"), ("s2", "c d")]
+            assert segs[1].t0 == pytest.approx(1.1) and segs[1].t1 == pytest.approx(2.2)
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+
+    run(body())
+
+
+def meet_event(muted: bool | None = True, in_call: bool = True) -> dict:
+    """A `meet_state` event as the extension sends it."""
+    return {
+        "v": 1,
+        "type": "meet_state",
+        "reason": "change",
+        "ts": 1_700_000_000_000,
+        "session": "tab-1",
+        "code": "abc-defg-hij" if in_call else None,
+        "in_call": in_call,
+        "muted": muted if in_call else None,
+    }
+
+
+def test_mic_speech_while_muted_in_meet_is_dropped_before_transcription(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            assert (await call(cfg, "screen_event", event=meet_event(muted=True)))["accepted"] is True
+            rec.emit("me", voice(0, n=16000))  # 0-1 s, muted; then 1 s of silence
+            await until(lambda: daemon._active.fed["me"] >= 2.0)
+            await call(cfg, "screen_event", event=meet_event(muted=False))
+            rec.emit("me", voice(0, n=16000))  # 2-3 s, mic on
+            rec.emit("others", voice(1))  # remote audio is never gated
+            state = await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            assert state["meet"] == {"in_call": True, "muted": False, "code": "abc-defg-hij"}
+            assert world.transcriber.calls == 2  # the muted chunk never reached Whisper
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+
+        md = world.store.dirs[mid]
+        assert sorted((s.track, s.t0) for s in md.segments()) == [("me", 2.0), ("others", 0.0)]
+        # Saved, so a re-decode of the mic audio can skip what Meet had muted.
+        assert md.meta().muted_spans == [[0.0, 1.0]]
+        assert [(r["t"], r["event"]["muted"]) for r in md.screen_events] == [(0.0, True), (2.0, False)]
+        assert all(isinstance(r["received_at"], float) for r in md.screen_events)
+
+    run(body())
+
+
+def test_mic_speech_is_kept_without_a_fresh_meet_report(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            # Each emit is followed by 1 s of silence.
+            rec.emit("me", voice(0, n=1600))  # 0-0.1 s: no extension yet, kept
+            await until(lambda: daemon._active.fed["me"] >= 1.1)
+            await call(cfg, "screen_event", event=meet_event(muted=True))  # at 1.1 s
+            rec.emit("me", voice(0, n=16000 * 6))  # 1.1-7.1 s: inside the report's 6 s window, dropped
+            rec.emit("me", voice(0, n=16000))  # 8.1-9.1 s: no heartbeat came, the report is stale, kept
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            assert world.transcriber.calls == 2
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+
+        assert [round(s.t0, 1) for s in world.store.dirs[mid].segments()] == [0.0, 8.1]
+
+    run(body())
+
+
+def test_a_stop_during_capture_start_waits_for_the_start(tmp_path, monkeypatch):
+    from tests.fakes import FakeRecorder
+
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    gate, order = threading.Event(), []
+    real_start, real_stop = FakeRecorder.start, FakeRecorder.stop
+
+    def slow_start(self):
+        gate.wait(5)
+        order.append("start")
+        real_start(self)
+
+    def stop(self):
+        order.append("stop")
+        real_stop(self)
+
+    monkeypatch.setattr(FakeRecorder, "start", slow_start)
+    monkeypatch.setattr(FakeRecorder, "stop", stop)
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            starting = asyncio.ensure_future(call(cfg, "start"))
+            await until(lambda: daemon._active is not None)
+            await call(cfg, "stop")
+            await asyncio.sleep(0.1)
+            assert order == []  # the stop waits; nothing stopped a recorder that never started
+            gate.set()
+            await starting
+            await wait_for_state(cfg, settled)
+        assert order == ["start", "stop"]
+
+    run(body())
+
+
+def test_refine_skips_the_saved_muted_spans(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    seen: list[list[list[float]]] = []
+
+    def refine(audio_dir: Path, segments, speakers, muted):
+        seen.append(muted)
+        return segments, speakers
+
+    backends.refine = refine
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            await call(cfg, "screen_event", event=meet_event(muted=True))
+            rec.emit("me", voice(0, n=16000))  # dropped
+            await until(lambda: daemon._active.fed["me"] >= 2.0)
+            await call(cfg, "screen_event", event=meet_event(muted=False))
+            rec.emit("me", voice(0, n=16000))  # kept
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+            await call(cfg, "refine", meeting_id=mid)
+            await until(lambda: bool(seen))
+            await wait_for_state(cfg, settled)
+        assert seen == [[[0.0, 1.0]]]
+
+    run(body())
+
+
+def test_a_replay_feeds_the_source_meetings_muted_spans_as_silence(tmp_path):
+    import json
+
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    source = tmp_path / "source"
+    (source / "audio").mkdir(parents=True)
+    # Only muted_spans is read: an odd value elsewhere must not break the replay.
+    (source / "meta.json").write_text(json.dumps({"speakers": None, "muted_spans": [[0.05, 0.1]]}))
+    fed: list[np.ndarray] = []
+    new_segmenter = backends.new_segmenter
+
+    def spy(track):
+        seg = new_segmenter(track)
+        if track == "me":
+            feed = seg.feed
+            seg.feed = lambda samples: (fed.append(np.array(samples)), feed(samples))[1]
+        return seg
+
+    backends.new_segmenter = spy
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start", replay=str(source / "audio"), realtime=False))["meeting_id"]
+            world.recorders[0].emit("me", np.ones(1600, dtype=np.float32))
+            await until(lambda: bool(fed))
+            world.recorders[0].finish_replay()
+            await wait_for_state(cfg, settled)
+        assert world.store.dirs[mid].meta().muted_spans == [[0.05, 0.1]]
+        block = fed[0]
+        assert block[:800].min() == 1.0 and block[800:].max() == 0.0
+
+    run(body())
+
+
+def test_saved_muted_spans_skip_bad_entries_and_keep_good_ones(tmp_path):
+    from meetscribe.daemon import _saved_muted_spans
+
+    (tmp_path / "audio").mkdir()
+    (tmp_path / "meta.json").write_text('{"muted_spans": [[3, 5], null, [7, 1e309], [9, 8], ["x", 1]]}')
+    assert _saved_muted_spans(tmp_path / "audio") == [[3.0, 5.0]]
+
+
+def test_screen_events_outside_a_recording_are_ignored_and_bad_ones_refused(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            assert (await call(cfg, "screen_event", event=meet_event()))["accepted"] is False
+            assert (await call(cfg, "status"))["state"]["meet"] is None
+            with pytest.raises(ipc.IpcError, match="bad screen event: in_call"):
+                await call(cfg, "screen_event", event={"type": "meet_state"})
+            with pytest.raises(ipc.IpcError, match="bad screen event: event must be an object"):
+                await call(cfg, "screen_event")
+
+            mid = (await call(cfg, "start"))["meeting_id"]
+            # The fresh report from before the start carries over: a meeting started while
+            # muted is gated before the next heartbeat.
+            assert (await call(cfg, "status"))["state"]["meet"] == {"in_call": True, "muted": True, "code": "abc-defg-hij"}
+            await call(cfg, "screen_event", event=meet_event(muted=None))
+            assert (await call(cfg, "status"))["state"]["meet"] == {"in_call": True, "muted": None, "code": "abc-defg-hij"}
+            await call(cfg, "screen_event", event=meet_event(in_call=False))
+            assert (await call(cfg, "status"))["state"]["meet"] is None
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+
+        assert [r["event"]["in_call"] for r in world.store.dirs[mid].screen_events] == [True, False]
 
     run(body())

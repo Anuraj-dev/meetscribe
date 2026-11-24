@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-import soundfile as sf
 
 from meetscribe.config import Config
 from meetscribe.models import TRACKS, Track
@@ -78,6 +77,7 @@ class Recorder:
         self._done_evt = threading.Event()
         self._procs: dict[Track, subprocess.Popen] = {}
         self._threads: list[threading.Thread] = []
+        self._replay_streams: dict[Track, _DecodeStream] = {}
 
     # ----- lifecycle -------------------------------------------------------------------
 
@@ -97,6 +97,8 @@ class Recorder:
         self._stop_evt.set()
         for proc in self._procs.values():
             _end_ffmpeg(proc)
+        for stream in self._replay_streams.values():
+            stream.close()  # unblocks a feeder waiting on the decoder's pipe
         for thread in self._threads:
             thread.join(timeout=STOP_GRACE_S + 5)
         self._done_evt.set()
@@ -180,29 +182,46 @@ class Recorder:
 
     def _start_replay(self) -> None:
         assert self._replay_dir is not None
-        # Decode up front so a missing or wrong-rate file fails in start(), not on a thread.
-        decoded: dict[Track, np.ndarray] = {}
-        for track in TRACKS:
-            src = self._replay_dir / f"{track}.ogg"
-            data, rate = sf.read(src, dtype="float32", always_2d=False)
-            if rate != SAMPLE_RATE:
-                raise ValueError(f"{src} is {rate} Hz; replay needs {SAMPLE_RATE} Hz")
-            if data.ndim == 2:
-                data = data.mean(axis=1, dtype=np.float32)
-            decoded[track] = data
-        for track in TRACKS:
-            shutil.copyfile(self._replay_dir / f"{track}.ogg", self._out_dir / f"{track}.ogg")
-        self._spawn(self._feed_replay, decoded)
-
-    def _feed_replay(self, decoded: dict[Track, np.ndarray]) -> None:
-        """Interleaves the tracks by sample offset so both advance together, like live capture."""
-        start = time.monotonic()
-        longest = max(len(x) for x in decoded.values())
+        if shutil.which("ffmpeg") is None:
+            raise FileNotFoundError("ffmpeg not found on PATH")
+        # A missing track (e.g. the mic was off) replays as nothing; both missing is an error.
+        sources = {t: self._replay_dir / f"{t}.ogg" for t in TRACKS if (self._replay_dir / f"{t}.ogg").is_file()}
+        if not sources:
+            raise FileNotFoundError(f"no me.ogg or others.ogg in {self._replay_dir}")
+        streams: dict[Track, _DecodeStream] = {}
         try:
-            for offset in range(0, longest, CHUNK_SAMPLES):
+            for track, src in sources.items():
+                streams[track] = _DecodeStream(src)
+            # Read ahead one chunk so a file ffmpeg cannot decode fails in start(), not on a thread.
+            for stream in streams.values():
+                stream.prime()
+        except Exception:
+            for stream in streams.values():
+                stream.close()
+            raise
+        self._replay_streams = streams
+        for track, src in sources.items():
+            shutil.copyfile(src, self._out_dir / f"{track}.ogg")
+        self._spawn(self._feed_replay, streams)
+
+    def _feed_replay(self, streams: dict[Track, _DecodeStream]) -> None:
+        """Interleaves the tracks by sample offset so both advance together, like live capture.
+        Decodes as it goes, so memory stays at a few chunks however long the tracks are."""
+        start = time.monotonic()
+        offset = 0
+        live = dict(streams)
+        try:
+            while live:
                 for track in TRACKS:
-                    chunk = decoded[track][offset : offset + CHUNK_SAMPLES]
-                    if len(chunk) == 0:
+                    stream = live.get(track)
+                    if stream is None:
+                        continue
+                    chunk = stream.read_chunk()
+                    if chunk is None:  # EOF: the other track may still be longer
+                        del live[track]
+                        rc = stream.close()
+                        if rc != 0 and not self._stop_evt.is_set():
+                            self._set_error(f"replay {track} decode failed (ffmpeg exit {rc}): {stream.detail()}")
                         continue
                     if self._realtime:
                         # Wait until this chunk's wall-clock time; returns early on stop().
@@ -211,10 +230,13 @@ class Recorder:
                             return
                     elif self._stop_evt.is_set():
                         return
-                    self._deliver(track, np.ascontiguousarray(chunk, dtype=np.float32), offset)
+                    self._deliver(track, chunk, offset)
+                offset += CHUNK_SAMPLES
         except Exception as exc:
             self._set_error(f"replay failed: {exc!r}")
         finally:
+            for stream in streams.values():
+                stream.close()
             self._done_evt.set()
 
     # ----- shared ----------------------------------------------------------------------
@@ -229,6 +251,72 @@ class Recorder:
         with self._lock:
             if self._error is None:
                 self._error = message
+
+
+class _DecodeStream:
+    """ffmpeg decoding one saved track to f32le 16 kHz mono on a pipe, read in 100 ms chunks.
+
+    soundfile rejects most Opus files ffmpeg wrote during real meetings, while ffmpeg reads
+    them all. The pipe holds at most ~64 KiB, so ffmpeg only decodes as fast as we consume.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path),
+            "-map", "0:a:0", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1",
+        ]
+        self._proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._tail: deque = deque(maxlen=STDERR_TAIL_LINES)
+        self._stderr = threading.Thread(target=_read_tail, args=(self._proc.stderr, self._tail), daemon=True)
+        self._stderr.start()
+        self._pending: np.ndarray | None = None
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def prime(self) -> None:
+        """Read the first chunk now; raise if ffmpeg produced nothing and failed."""
+        self._pending = self._read()
+        if self._pending is None:
+            rc = self._proc.wait()
+            if rc != 0:
+                self._stderr.join(timeout=2)
+                raise ValueError(f"cannot decode {self.path} (ffmpeg exit {rc}): {self.detail()}")
+
+    def read_chunk(self) -> np.ndarray | None:
+        """The next chunk (the last may be short), or None at EOF."""
+        if self._pending is not None:
+            chunk, self._pending = self._pending, None
+            return chunk
+        return self._read()
+
+    def _read(self) -> np.ndarray | None:
+        try:
+            buf = self._proc.stdout.read(CHUNK_SAMPLES * 4)  # blocks until a full chunk or EOF
+        except ValueError:  # stop() closed the pipe: same as EOF
+            return None
+        usable = len(buf) // 4 * 4
+        if usable == 0:
+            return None
+        return np.frombuffer(buf[:usable], dtype="<f4").astype(np.float32)
+
+    def close(self) -> int:
+        """Ends ffmpeg if it is still running and returns its exit code. Idempotent."""
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                if self._proc.poll() is None:
+                    # A decoder has nothing to save, and ffmpeg ignores SIGTERM while it is
+                    # blocked writing to a full pipe, so kill it outright.
+                    self._proc.kill()
+                rc = self._proc.wait()
+                self._stderr.join(timeout=2)
+                self._proc.stdout.close()
+                return rc
+        return self._proc.wait()
+
+    def detail(self) -> str:
+        return " | ".join(self._tail) or "no ffmpeg output"
 
 
 def _end_ffmpeg(proc: subprocess.Popen) -> None:

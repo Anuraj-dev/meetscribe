@@ -6,6 +6,7 @@ and notes both use it, so `j`/`k`, `/` filtering and `enter` behave the same way
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
 from typing import Any
 
@@ -156,7 +157,10 @@ class TranscriptPane(LinePane):
         self._colors = SpeakerColors()
         self._placeholder = None
         self.cursor_index = -1
-        self.rows = [self._row(seg, names.get(str(seg["speaker_id"]), str(seg["speaker_id"]))) for seg in segments]
+        # Rows stay in time order (jump_to bisects their starts); a saved live transcript is
+        # in commit order, which can put a late remote window after a later line.
+        ordered = sorted(segments, key=lambda seg: float(seg["t0"]))
+        self.rows = [self._row(seg, names.get(str(seg["speaker_id"]), str(seg["speaker_id"]))) for seg in ordered]
         if self.rows:
             await self.mount_all(self.rows)
             self._seen = {row.segment_id for row in self.rows if isinstance(row, SegmentRow)}
@@ -177,7 +181,9 @@ class TranscriptPane(LinePane):
         self._refresh_subtitle()
 
     async def append(self, segment: dict[str, Any], speaker_name: str) -> None:
-        """Add one live segment. Duplicates (same segment id) are ignored."""
+        """Add one live segment at its place in time. Remote speech arrives once its decode
+        window closes, so it can start before rows already shown. Duplicates (same segment
+        id) are ignored."""
         seg_id = int(segment["id"])
         if seg_id in self._seen:
             return
@@ -186,8 +192,15 @@ class TranscriptPane(LinePane):
             await self._placeholder.remove()
             self._placeholder = None
         row = self._row(segment, speaker_name)
-        self.rows.append(row)
-        await self.mount(row)
+        i = bisect.bisect_right([r.t0 for r in self.rows], row.t0)  # type: ignore[attr-defined]
+        if i == len(self.rows):
+            self.rows.append(row)
+            await self.mount(row)
+        else:
+            await self.mount(row, before=self.rows[i])
+            self.rows.insert(i, row)
+            if self.cursor_index >= i:
+                self.cursor_index += 1  # the cursor stays on the row it was on
         if self.follow:
             self._pin_to_bottom()
 

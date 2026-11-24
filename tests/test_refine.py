@@ -1,15 +1,17 @@
-"""End-of-meeting refinement: offline voice clustering, windows and language choice."""
+"""End-of-meeting passes: offline voice clustering, the stop relabel, and the `refine`
+command's windows and language choice."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from meetscribe.config import SpeakersConfig
 from meetscribe.models import Segment, Speaker
-from meetscribe.refine import SAMPLE_RATE, best_decode, refine, windows
+from meetscribe.refine import SAMPLE_RATE, best_decode, refine, relabel, windows
 from meetscribe.speakers import cluster
+from meetscribe.window import Decoded, Piece
 
 
 @dataclass
@@ -18,6 +20,7 @@ class R:
     lang: str | None
     avg_logprob: float
     no_speech_prob: float = 0.0
+    words: list[tuple[float, float, str]] = field(default_factory=list)
 
 
 def seg(i: int, t0: float, t1: float, track: str = "others", sid: str = "s1", text: str = "x") -> Segment:
@@ -129,7 +132,9 @@ class Echo:
 
     def transcribe(self, samples: np.ndarray, language: str | None = None) -> R:
         self.calls += 1
-        return R(f"{language}:{len(samples) / SAMPLE_RATE:.1f}s", language, -0.5 if language == "hi" else -0.9)
+        n = len(samples) / SAMPLE_RATE
+        text = f"{language}:{n:.1f}s"
+        return R(text, language, -0.5 if language == "hi" else -0.9, words=[(0.0, n, text)])
 
 
 def track(spans: list[tuple[float, float, float]], total_s: float = 60.0) -> np.ndarray:
@@ -160,7 +165,8 @@ def test_refine_reclusters_split_live_speakers_and_keeps_names():
         "s2": Speaker("s2", "Speaker 2", "others"),
         "s3": Speaker("s3", "Speaker 3", "others"),
     }
-    out, speakers = refine(audio, live_segs, live, Echo(), ToneEmbedder(), SpeakersConfig(), ["en", "hi"])
+    echo = Echo()
+    out, speakers = refine(audio, live_segs, live, echo, ToneEmbedder(), SpeakersConfig(), ["en", "hi"])
 
     assert set(speakers) == {"me", "s1", "s2"}
     assert speakers["s1"].name == "Asha" and speakers["me"].name == "Raja"
@@ -176,6 +182,8 @@ def test_refine_reclusters_split_live_speakers_and_keeps_names():
     assert out[0].t1 == 7.0  # segments 1 and 2 were decoded as one window
     assert all(s.lang == "hi" and s.text.startswith("hi:") for s in out)
     assert [s.id for s in out] == list(range(1, 7))
+    assert echo.calls == 6 * 2  # a full re-decode: every window, in both languages
+    assert out[0].words == [(0.0, 7.0, "hi:7.0s")]  # word times moved to meeting time
 
 
 def test_refine_with_nothing_embeddable_keeps_one_remote_voice():
@@ -191,3 +199,82 @@ def test_refine_with_nothing_embeddable_keeps_one_remote_voice():
     )
     assert {s.speaker_id for s in out} == {"s4"}
     assert speakers["s4"].name == "Speaker 1"
+
+
+# --- relabel (stop) ----------------------------------------------------------------------
+
+
+A, B = unit(1, 0, 0), unit(0, 1, 0)
+
+
+def remote(pieces: list[tuple[float, float, np.ndarray | None, str]], words: list[tuple[float, float, str]]) -> Decoded:
+    return Decoded("others", "en", words, [Piece(t0, t1, None, emb, sid) for t0, t1, emb, sid in pieces])
+
+
+def test_relabel_reclusters_cached_embeddings_and_splits_a_window_at_the_voice_change():
+    # Live tracking split voice A over s1 (named) and s3, and put B's turn at 26.5 s into s3 too.
+    decoded = [
+        remote([(0, 6, A, "s1"), (6.2, 6.6, None, "s3")], [(0, 3, "a1"), (3, 6, "a2"), (6.2, 6.6, "a3")]),
+        Decoded("me", "en", [(2, 4, "m1")], [Piece(2, 4, None, None, "me")]),
+        remote([(13, 19, B, "s2")], [(13, 19, "b1")]),
+        remote([(20, 26, A, "s3"), (26.5, 32, B, "s3")], [(20, 23, "a4"), (23, 26, "a5"), (26.5, 29, "b2"), (29, 32, "b3")]),
+    ]
+    live = {
+        "me": Speaker("me", "Raja", "me", True),
+        "s1": Speaker("s1", "Asha", "others", True),
+        "s2": Speaker("s2", "Speaker 2", "others"),
+        "s3": Speaker("s3", "Speaker 3", "others"),
+    }
+    out, speakers = relabel(decoded, live, SpeakersConfig())
+
+    assert set(speakers) == {"me", "s1", "s2"}
+    assert speakers["s1"].name == "Asha" and speakers["s2"].name == "Speaker 1"
+    assert [(s.id, s.t0, s.t1, s.speaker_id, s.text) for s in out] == [
+        (1, 0, 6.6, "s1", "a1 a2 a3"),  # the short unembedded piece takes its nearest voice
+        (2, 2, 4, "me", "m1"),
+        (3, 13, 19, "s2", "b1"),
+        (4, 20, 26, "s1", "a4 a5"),
+        (5, 26.5, 32, "s2", "b2 b3"),  # one live window, two voices: two segments
+    ]
+    assert out[4].words == [(26.5, 29, "b2"), (29, 32, "b3")]
+
+
+def test_relabel_with_no_remote_speech_keeps_the_me_track():
+    out, speakers = relabel([Decoded("me", "en", [(1, 2, "hi")], [Piece(1, 2, None)])], {}, SpeakersConfig())
+    assert [(s.speaker_id, s.text) for s in out] == [("me", "hi")]
+    assert set(speakers) == {"me"}
+
+
+def test_a_fresh_id_never_repeats_an_id_merged_away_at_stop():
+    from meetscribe.config import SpeakersConfig
+    from meetscribe.refine import _speaker_ids
+
+    # The stop merged s2 into s1, so the table has no s2, but the live transcript still does.
+    live = {"me": Speaker("me", "Me", "me", True), "s1": Speaker("s1", "Speaker 1", "others", False)}
+    remote = [Segment(1, 0.0, 30.0, "others", "s1", ""), Segment(2, 30.0, 40.0, "others", "s2", ""),
+              Segment(3, 40.0, 50.0, "others", "s1", "")]
+    ids, _ = _speaker_ids(remote, [0, 1, 2], {}, live, None, SpeakersConfig())
+    assert len(set(ids.values())) == 3
+
+
+def test_refine_borrows_the_ids_given_since_the_stop():
+    from meetscribe.refine import borrow_speaker_ids
+
+    live = [Segment(1, 0.0, 10.0, "others", "s1", ""), Segment(2, 10.0, 20.0, "others", "s1", ""),
+            Segment(3, 5.0, 6.0, "me", "me", "")]
+    current = [Segment(1, 0.0, 9.0, "others", "s1", ""), Segment(2, 9.5, 21.0, "others", "s3", "")]
+    assert [s.speaker_id for s in borrow_speaker_ids(live, current)] == ["s1", "s3", "me"]
+
+
+def test_a_stray_second_of_a_named_id_does_not_carry_the_name_to_another_voice():
+    from meetscribe.config import SpeakersConfig
+    from meetscribe.refine import _speaker_ids
+
+    live = {"me": Speaker("me", "Me", "me", True), "s1": Speaker("s1", "Speaker 1", "others", False),
+            "s2": Speaker("s2", "Priya", "others", True)}
+    # Voice 0 (60 s) is unnamed, with one second mislabeled Priya live; voice 1 (20 s) is Priya.
+    remote = [Segment(1, 0.0, 59.0, "others", "s1", ""), Segment(2, 59.0, 60.0, "others", "s2", ""),
+              Segment(3, 60.0, 80.0, "others", "s2", "")]
+    ids, speakers = _speaker_ids(remote, [0, 0, 1], {}, live, None, SpeakersConfig())
+    assert ids == {0: "s1", 1: "s2"}
+    assert not speakers["s1"].named and speakers["s2"].name == "Priya"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import filecmp
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ import soundfile as sf
 
 from meetscribe.capture import CHUNK_SAMPLES, Recorder, chunk_level
 from meetscribe.config import Config
+from meetscribe.refine import decode_audio
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -60,7 +62,7 @@ def test_replay_feeds_every_sample_in_order_and_copies_files(tmp_path):
         rec.stop()
 
     for track in ("me", "others"):
-        decoded, _ = sf.read(FIXTURES / f"{track}.ogg", dtype="float32")
+        decoded = decode_audio(FIXTURES / f"{track}.ogg")
         total = sum(n for _, n in seen[track])
         assert total == len(decoded), track
         # Offsets must be contiguous, starting at 0, in chunk-size steps.
@@ -98,6 +100,101 @@ def test_stop_interrupts_realtime_replay(tmp_path):
     rec.stop()
     assert time.monotonic() - t0 < 2.0
     assert rec.wait_done(timeout=0.01)  # stop() releases waiters
+
+
+needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+
+
+def _ffmpeg_opus(path: Path, seconds: float, rate: int = 48000) -> Path:
+    """An Opus/OGG written by ffmpeg's libopus, as live capture writes it (soundfile rejects many)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-nostdin", "-y", "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={rate}",
+         "-t", str(seconds), "-ac", "1", "-ar", "16000", "-c:a", "libopus", "-b:a", "32k", str(path)],
+        check=True,
+    )
+    return path
+
+
+def _replay_all(replay: Path, out: Path) -> tuple[dict[str, list[tuple[int, np.ndarray]]], list[str], Recorder]:
+    """Replays fast to the end. Returns the chunks per track, the track order of deliveries, and the recorder."""
+    seen: dict[str, list[tuple[int, np.ndarray]]] = {"me": [], "others": []}
+    order: list[str] = []
+
+    def on_audio(track, chunk, offset):
+        seen[track].append((offset, chunk))
+        order.append(track)
+
+    rec = Recorder(Config(), out, on_audio, replay_dir=replay, realtime=False)
+    rec.start()
+    try:
+        assert rec.wait_done(timeout=30)
+    finally:
+        rec.stop()
+    return seen, order, rec
+
+
+@needs_ffmpeg
+def test_replay_decodes_ffmpeg_opus_with_unequal_lengths(tmp_path):
+    replay = tmp_path / "replay"
+    _ffmpeg_opus(replay / "me.ogg", 3.0)
+    _ffmpeg_opus(replay / "others.ogg", 1.0)
+    seen, order, rec = _replay_all(replay, tmp_path / "out")
+    assert rec.error is None, rec.error
+    for track, seconds in (("me", 3.0), ("others", 1.0)):
+        offsets = [o for o, _ in seen[track]]
+        assert offsets == list(range(0, CHUNK_SAMPLES * len(offsets), CHUNK_SAMPLES))
+        got = np.concatenate([c for _, c in seen[track]])
+        assert got.dtype == np.float32
+        np.testing.assert_array_equal(got, decode_audio(replay / f"{track}.ogg"))
+        assert abs(len(got) / 16000 - seconds) < 0.05, (track, len(got))
+        assert filecmp.cmp(replay / f"{track}.ogg", tmp_path / "out" / f"{track}.ogg", shallow=False)
+    # Interleaved while both run: the first 10 deliveries alternate me/others.
+    assert order[:10] == ["me", "others"] * 5
+    # After the short track ends, the long one continues alone to its EOF.
+    assert order[-5:] == ["me"] * 5
+
+
+@needs_ffmpeg
+def test_replay_with_one_track_missing(tmp_path):
+    replay = tmp_path / "replay"
+    _ffmpeg_opus(replay / "others.ogg", 1.0)
+    seen, _, rec = _replay_all(replay, tmp_path / "out")
+    assert rec.error is None
+    assert seen["me"] == []
+    assert sum(len(c) for _, c in seen["others"]) == len(decode_audio(replay / "others.ogg"))
+    assert not (tmp_path / "out" / "me.ogg").exists()
+
+
+def test_replay_with_no_tracks_fails_in_start(tmp_path):
+    (tmp_path / "replay").mkdir()
+    rec = Recorder(Config(), tmp_path / "out", lambda *_: None, replay_dir=tmp_path / "replay", realtime=False)
+    with pytest.raises(FileNotFoundError):
+        rec.start()
+
+
+@needs_ffmpeg
+def test_replay_of_undecodable_track_fails_in_start(tmp_path):
+    replay = tmp_path / "replay"
+    _ffmpeg_opus(replay / "me.ogg", 0.5)
+    (replay / "others.ogg").write_bytes(b"not an ogg file at all")
+    rec = Recorder(Config(), tmp_path / "out", lambda *_: None, replay_dir=replay, realtime=False)
+    with pytest.raises(ValueError, match="cannot decode"):
+        rec.start()
+
+
+@needs_ffmpeg
+def test_replay_of_truncated_track_ends_at_eof(tmp_path):
+    """A recording cut off mid-page (daemon killed) still replays what was written, then ends."""
+    replay = tmp_path / "replay"
+    full = _ffmpeg_opus(tmp_path / "full.ogg", 2.0)
+    data = full.read_bytes()
+    replay.mkdir()
+    (replay / "me.ogg").write_bytes(data[: len(data) * 2 // 3])
+    seen, _, rec = _replay_all(replay, tmp_path / "out")
+    assert rec.wait_done(timeout=0)
+    n = sum(len(c) for _, c in seen["me"])
+    assert 0 < n < 2 * 16000
 
 
 def test_levels_and_error_before_start(tmp_path):
