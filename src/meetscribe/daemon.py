@@ -140,6 +140,7 @@ class _Active:
     live_seen: int = 0
     error: str | None = None
     stopping: bool = False
+    stopped_at: float = 0.0  # monotonic time of the stop, for stage timing
     finish: asyncio.Task | None = None
     worker: asyncio.Task | None = None
     live: asyncio.Task | None = None
@@ -523,6 +524,7 @@ class Daemon:
         """Start finalizing a meeting once. Returns the same task on repeat calls."""
         if active.finish is None:
             active.stopping = True
+            active.stopped_at = time.monotonic()
             active.stop_event.set()
             active.finish = self._spawn(self._finish(active))
             self._publish()
@@ -531,7 +533,9 @@ class Daemon:
     async def _finish(self, active: _Active) -> None:
         """Drain and save the meeting, free the daemon for the next one, then write final notes."""
         md, meta = active.md, active.meta
-        t_stop = time.monotonic()
+        # Measured from the stop itself: a busy event loop can start this task seconds later.
+        t_stop = active.stopped_at or time.monotonic()
+        log_stage("stop.scheduled", time.monotonic() - t_stop)
         try:
             try:
                 with timed("stop.recorder"):
@@ -547,12 +551,13 @@ class Daemon:
                         active.chunks.put_nowait(chunk)
             finally:
                 active.chunks.put_nowait(None)  # always, or the transcriber waits forever
-            with timed("stop.drain", segments=len(active.segments)):
+            with timed("stop.drain") as f:
                 # Transcribes whatever was still queued, and lets a running live-notes call end.
                 if active.worker is not None:
                     await active.worker
                 if active.live is not None:
                     await active.live
+                f["segments"] = len(active.segments)
 
             meta.ended_at = meta.started_at + self._elapsed(active) if active.replay else time.time()
             meta.speakers = dict(active.tracker.speakers)
