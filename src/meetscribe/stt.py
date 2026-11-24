@@ -63,6 +63,8 @@ def filter_text(
     # The Oriserve Hinglish fine-tunes print "nan" (an empty training label) on noise.
     if _normalise(text) == "nan":
         return ""
+    if not any(c.isalnum() for c in text):  # punctuation alone is never speech
+        return ""
     if _normalise(text) in HALLUCINATIONS and (rms < SILENCE_RMS or duration_s < SHORT_CHUNK_S):
         return ""
     if no_speech_prob > NO_SPEECH_MAX and avg_logprob < LOGPROB_MIN:
@@ -130,8 +132,19 @@ class Transcriber:
         )
         segs = list(segments)
         # Each faster-whisper segment is filtered alone, so one loop or hallucination drops
-        # only its own words, not the whole window.
-        words = [w for s in segs if self._keep(s, samples, alone=len(segs) == 1) for w in _words_of(s)]
+        # only its own words, not the whole window. A loop can also come out as the same
+        # short phrase in many segments: when the decode's shared ratio says loop, a segment
+        # that repeats an earlier one of the same decode is dropped.
+        loop = bool(segs) and segs[0].compression_ratio > COMPRESSION_MAX
+        seen: set[str] = set()
+        words = []
+        for s in segs:
+            key = _normalise(" ".join(w for _, _, w in _words_of(s)))
+            if loop and key in seen:
+                continue
+            seen.add(key)
+            if self._keep(s, samples, alone=len(segs) == 1):
+                words.extend(_words_of(s))
         if segs:
             no_speech = max(s.no_speech_prob for s in segs)
             avg_logprob = sum(s.avg_logprob for s in segs) / len(segs)

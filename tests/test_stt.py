@@ -180,6 +180,19 @@ def test_a_loud_short_thank_you_between_speech_is_kept_but_alone_is_dropped():
     assert _transcribe([_seg(0.0, 1.0, "Thank you.")], loud[: 2 * SR]).text == ""
 
 
+def test_a_loop_split_into_repeated_segments_keeps_only_the_first():
+    shared = dict(compression_ratio=3.4)  # the decode as a whole is a loop
+    segs = [_seg(i * 1.0, i + 1.0, "theek hai", **shared) for i in range(10)]
+    assert _transcribe(segs, np.full(10 * SR, 0.2, dtype=np.float32)).text == "theek hai"
+    # Without the decode's loop score, repeats are ordinary speech.
+    segs = [_seg(i * 1.0, i + 1.0, "theek hai") for i in range(3)]
+    assert _transcribe(segs, np.full(3 * SR, 0.2, dtype=np.float32)).text == "theek hai theek hai theek hai"
+
+
+def test_punctuation_alone_is_never_speech():
+    assert filter_text("...", rms=0.2, duration_s=9.0, no_speech_prob=0.0, avg_logprob=-0.1, compression_ratio=1.0) == ""
+
+
 def test_low_confidence_is_judged_per_segment():
     # High no_speech for the whole decode; only the segment whose own words are unsure goes.
     segs = [_seg(0.0, 3.0, "haan deploy ho gaya", no_speech_prob=0.8), _seg(3.0, 6.0, "kuch bhi", prob=0.1, no_speech_prob=0.8)]
