@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "meetscribe Meet bridge",
+  "version": "0.1.0",
+  "description": "Tells the local meetscribe transcriber whether your mic is on in Google Meet.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzBCc/ZQXsB57MeMNfdDAw5S7+YZyfBqe+A5TkldgQ8Qs7OKUsrqH9Jzdp00AWk4VBXv2lQLb1Zb3wGnm7kOG4MHOjM1t9NutmakdY6N2XxWm4aHeV2aMZJ2G3HDHf3gbMZZUyPIq+nqj7Ee1xBcmtprkeOT/G2GhgbRbs4eExbNMDI3E/QYzMqnaxUue7+ji0u8OwLulREw4cp5KrSd7fadhvE+z2P/lQ73x9tcwQ92VsCxpFeN3RUUyqgLCs1XIpV8uotdcz7+2b0xRM27OzYcsmflCSFPB9agWCHjRo4q0eWmVAEk1kq0GPtD3AMtVtnSC9NjiMMaoZoj1pZA6HQIDAQAB",
+  "permissions": ["nativeMessaging"],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["meet-dom.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
