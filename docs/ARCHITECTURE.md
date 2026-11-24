@@ -109,6 +109,7 @@ class SttResult:
     lang: str | None
     avg_logprob: float
     no_speech_prob: float
+    words: list[tuple[float, float, str]]   # (t0, t1, text), seconds from the start of `samples`
 
 class Transcriber:
     def __init__(self, cfg: SttConfig): ...      # calls gpu.preload_cuda_libs() first; loads WhisperModel
@@ -120,7 +121,17 @@ class Transcriber:
     # hallucination list (thank you / thanks for watching / subscribe / "you" / "."), and the chunk's
     # RMS is low or the text is the whole output for a < 2 s chunk; drop if no_speech_prob > 0.6
     # and avg_logprob < -1.0; drop if compression_ratio > 2.4 (repetition loops).
+    # The rules run per faster-whisper segment, so one bad segment drops only its own words.
 ```
+
+### window.py
+Live decode windows. A track's VAD chunks join one window until a pause of 1 s (in audio
+fed, not wall time) or 20 s; a chunk that crosses the cap is split. Each window is decoded
+once with word timings. Each chunk ("piece") keeps its own speaker embedding, and each word
+takes the speaker of the piece it overlaps most, so one window can yield several segments.
+At stop, `refine.relabel` re-clusters the cached piece embeddings on the CPU and rebuilds the
+segments from the stored words; it makes no Whisper calls. Live segments are committed in
+window-close order, not time order, so live notes advance by segment id (`Notes.upto_id`).
 
 ### speakers.py  (owner: audio worker)
 ```python
@@ -317,9 +328,9 @@ report, and at most 6 s past it, so if heartbeats stop the gate opens by itself.
 `session` than the tracked call is ignored. No pad is added after unmuting: the audio clock
 lags the wall clock by capture buffering, so the unmute already lands slightly early.
 
-Limits: the muted audio is still in `audio/me.ogg`; refine reruns Whisper only inside live
-segment windows, so dropped chunks normally stay out, but a very short muted chunk within 1 s
-of kept speech can be merged back into a refine window.
+Limits: the muted audio is still in `audio/me.ogg`. The stop path never decodes again, so
+dropped chunks stay out. The explicit `meetscribe refine` re-decodes inside live segment
+windows; a very short muted chunk within 1 s of kept speech can be merged back into one.
 
 ### tui/  (owner: TUI worker)
 A Textual app: `meetscribe.tui.app:MeetscribeApp(cfg)`. Live data comes over `subscribe`
