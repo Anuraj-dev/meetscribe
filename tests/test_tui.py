@@ -244,6 +244,15 @@ def test_live_meeting_is_on_top_with_meters_and_follows_new_segments():
             assert app.transcript.rows[-1].speaker_name == "Priya"
             assert app.transcript.rows[-1].text_value == "new words"
 
+            # A remote window that closed late lands at its time, not at the bottom.
+            late = {**segment(5, 3.0, "s2", "late words").to_dict(), "meeting_id": LIVE_ID, "speaker": "Sam"}
+            client.push("segment", late)
+            await until(pilot, lambda: len(app.transcript.rows) == 5, what="late segment inserted")
+            starts = [row.t0 for row in app.transcript.rows]
+            assert starts == sorted(starts)
+            assert app.transcript.rows[starts.index(3.0)].text_value == "late words"
+            assert list(app.transcript.children) == app.transcript.rows  # screen order matches
+
     asyncio.run(scenario())
 
 
