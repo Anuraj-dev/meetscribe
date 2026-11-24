@@ -110,6 +110,44 @@ llama-server's OpenAI-compatible API, and ffmpeg as a subprocess.
 - **M2, live TUI.** Three panes, live transcript, rolling notes, marks.
 - **M3, history.** Meeting list, rename, search, export, delete.
 
+## v2 milestones (2026-11-24)
+
+Measured on the 58-min meeting of 2026-11-23: stop → notes took about 8–9 min. Refine
+re-transcribed the whole meeting on the GPU (~4 min), the English pass took ~1.7 min, and
+Groq final notes ~2.5 min with repeated 429s. Refine decodes each window once (forced `en`,
+the Hinglish fine-tunes' Roman mode); the en+hi double decode only runs with
+`language = "auto"`.
+
+Order (reviewed with GPT 6.2 Sol). Each step ships alone and has its own gate.
+
+1. **Replay real meetings and measure.** Replay decodes saved tracks with ffmpeg (soundfile
+   rejected most real archives). Log each end-of-meeting stage. Record a baseline: CPU,
+   process-tree RSS, VRAM, stop → transcript/English/notes.
+2. **Model screen.** Prime fp16 vs Prime `int8_float16` vs Apex `int8_float16` on VOISU's
+   40 Hinglish + 40 English + 12 negative clips, same decode settings. Gate: ≤ +2 WER points
+   per language, no new name/number errors, ≥ 15% less VRAM. Then confirm on 30–50
+   hand-labelled windows from a real meeting. Keep fp16 if inconclusive.
+3. **Transcribe once.** Live decodes remote audio in 8–20 s windows (close at a ≥ 1 s pause
+   or 20 s), with word timestamps. Speaker embeddings stay per short VAD chunk and are
+   cached; each word takes the label of the chunk it overlaps. On stop, refine only
+   re-clusters on the CPU and relabels words: no Whisper calls after the last window
+   drains. Live notes use a committed segment sequence, not `max(t1)`, so late remote rows
+   are not skipped. `meetscribe refine` stays as an explicit full re-decode. Gates: p95
+   remote word → display ≤ 22 s, ≥ 95% usable word alignment, speaker-attributed WER
+   within 2 points of today's final transcript.
+4. **Rest of the stop spike.** Reuse embeddings, avoid full-track PCM copies, check
+   clustering memory on long meetings, and stop Groq notes from waiting on the English
+   pass. Only move more work live if measurements say so.
+5. **Google Meet.** A Chrome MV3 extension → Native Messaging host (`meetscribe
+   native-host`) → daemon, events in `screen_events.jsonl`.
+   - First: drop mic speech while muted in Meet (meetscribe records the OS mic, which
+     Meet's mute does not touch). Unknown or stale state keeps speech.
+   - Then real speaker names: per-track sample anchors, a filtered overlap matrix +
+     Hungarian assignment with abstention, provenance on speakers, a VoiceBook runner-up
+     margin. Gate: zero false names on a labelled real Meet call.
+   - Then the record prompt on joining a call, the calendar title (ICS, OAuth fallback),
+     and an AI title only when the title is blank.
+
 ## Risks
 
 - **A 1B model invents things.** Mitigations: a strict prompt, every item must cite a
