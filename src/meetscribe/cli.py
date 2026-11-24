@@ -271,7 +271,7 @@ def cmd_show(args: argparse.Namespace, cfg: Config) -> int:
     print(_show(notes.markdown) if notes else "(no notes yet)")
     if args.transcript:
         print()
-        for seg in md.segments():
+        for seg in sorted(md.segments(), key=lambda s: s.t0):  # a live transcript is in commit order
             speaker = meta.speakers.get(seg.speaker_id)
             name = speaker.name if speaker else seg.speaker_id
             print(f"[{fmt_ts(seg.t0)}] {_show(name)}: {_show(seg.english or seg.text)}")

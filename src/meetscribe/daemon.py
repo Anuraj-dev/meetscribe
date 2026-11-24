@@ -31,6 +31,7 @@ from meetscribe.config import Config
 from meetscribe.ipc import CommandError, Connection, Msg
 from meetscribe.models import TRACKS, Mark, MeetingMeta, Notes, NotesKind, Segment, Speaker, Track
 from meetscribe.timing import log_stage, timed
+from meetscribe.window import Decoded, Window, Windower, runs, text_of
 
 if TYPE_CHECKING:
     from meetscribe.segmenter import SpeechChunk
@@ -56,6 +57,8 @@ class RecorderLike(Protocol):
 class SegmenterLike(Protocol):
     def feed(self, samples: np.ndarray) -> list[SpeechChunk]: ...
     def flush(self) -> list[SpeechChunk]: ...
+    @property
+    def in_speech(self) -> bool: ...
 
 
 class TranscriberLike(Protocol):
@@ -115,9 +118,12 @@ class Backends:
     store: StoreLike
     close: Callable[[], None] = lambda: None
     release_llm: Callable[[], None] = lambda: None  # free the LLM's VRAM between meetings
-    # End-of-meeting passes; None skips them. `refine` re-transcribes the saved audio in
-    # longer windows and re-clusters remote voices (uses the transcriber and embedder).
-    # `translate` adds English text to each segment (uses the LLM).
+    # End-of-meeting passes; None skips them. `relabel` runs at stop: it re-clusters the
+    # remote voices from the live embeddings and rebuilds segments from the live words (CPU
+    # only). `refine` is the `refine` command: it re-transcribes the saved audio and
+    # re-clusters (uses the transcriber and embedder). `translate` adds English text to each
+    # segment (uses the LLM).
+    relabel: Callable[[list[Decoded], dict[str, Speaker]], tuple[list[Segment], dict[str, Speaker]]] | None = None
     refine: Callable[[Path, list[Segment], dict[str, Speaker]], tuple[list[Segment], dict[str, Speaker]]] | None = None
     translate: Callable[[list[Segment], dict[str, Speaker]], list[Segment]] | None = None
 
@@ -131,10 +137,12 @@ class _Active:
     recorder: RecorderLike
     segmenters: dict[Track, SegmenterLike]
     tracker: TrackerLike
-    chunks: asyncio.Queue[SpeechChunk | None]
+    windows: asyncio.Queue[Window | None]  # closed windows, in the order they closed
     stop_event: asyncio.Event
     replay: bool = False
-    segments: list[Segment] = field(default_factory=list)
+    windowers: dict[Track, Windower] = field(default_factory=lambda: {t: Windower(t) for t in TRACKS})
+    decoded: list[Decoded] = field(default_factory=list)  # every window with words, for relabel
+    segments: list[Segment] = field(default_factory=list)  # in the order they were committed
     recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=4))
     fed: dict[Track, float] = field(default_factory=lambda: {t: 0.0 for t in TRACKS})  # audio seconds per track
     live_seen: int = 0
@@ -309,7 +317,7 @@ class Daemon:
             recorder=recorder,
             segmenters={t: backends.new_segmenter(t) for t in TRACKS},
             tracker=backends.new_tracker(None),
-            chunks=asyncio.Queue(),
+            windows=asyncio.Queue(),
             stop_event=asyncio.Event(),
             replay=replay is not None,
         )
@@ -456,50 +464,75 @@ class Daemon:
 
     def _feed(self, active: _Active, track: Track, samples: np.ndarray) -> None:
         if active.worker is not None and active.worker.done():
-            return  # the meeting is drained; nothing reads these chunks any more
+            return  # the meeting is drained; nothing reads these windows any more
         active.fed[track] += len(samples) / self.cfg.audio.sample_rate
-        for chunk in active.segmenters[track].feed(samples):
-            active.chunks.put_nowait(chunk)
+        segmenter = active.segmenters[track]
+        for chunk in segmenter.feed(samples):
+            self._handle_chunk(active, chunk)
+        # Pauses are measured in audio fed, not wall time: a replay windows like a live meeting.
+        self._queue(active, active.windowers[track].progress(active.fed[track], segmenter.in_speech))
+
+    def _handle_chunk(self, active: _Active, chunk: SpeechChunk) -> None:
+        """Every VAD chunk enters here, on the event loop, before it joins a decode window."""
+        self._queue(active, active.windowers[chunk.track].add(chunk))
+
+    def _queue(self, active: _Active, windows: list[Window]) -> None:
+        for w in windows:
+            active.windows.put_nowait(w)
 
     async def _transcribe_loop(self, active: _Active) -> None:
         while True:
-            chunk = await active.chunks.get()
-            if chunk is None:
+            window = await active.windows.get()
+            if window is None:
                 return
             try:
-                await self._handle_chunk(active, chunk)
+                await self._handle_window(active, window)
             except Exception as e:
-                log.exception("transcribing %s at %.1fs failed", chunk.track, chunk.t0)
+                log.exception("transcribing %s at %.1fs failed", window.track, window.t0)
                 self._error = f"transcription failed: {e}"
                 self._publish()
 
-    async def _handle_chunk(self, active: _Active, chunk: SpeechChunk) -> None:
+    async def _handle_window(self, active: _Active, window: Window) -> None:
+        """Decode one window, label each piece's voice, and commit one segment per run of
+        words from one voice."""
         backends = self._require()
+        pieces = window.pieces
         async with self._stt_lock:
             with self._busy_as("transcribing"):
-                result = await asyncio.to_thread(backends.transcriber.transcribe, chunk.samples)
-                text = result.text.strip()
-                if not text:
+                result = await asyncio.to_thread(backends.transcriber.transcribe, window.samples())
+                if not result.text.strip():
                     return
-                emb = None
-                if chunk.track == "others":  # only remote voices need a speaker embedding
-                    emb = await asyncio.to_thread(backends.embedder.embed, chunk.samples)
-        speaker_id = active.tracker.assign(chunk.track, emb, chunk.t1 - chunk.t0)
-        speaker = active.tracker.speakers[speaker_id]
-        seg = Segment(
-            id=len(active.segments) + 1,
-            t0=chunk.t0,
-            t1=chunk.t1,
-            track=chunk.track,
-            speaker_id=speaker_id,
-            text=text,
-            lang=result.lang,
-        )
+                if window.track == "others":  # only remote voices need a speaker embedding
+                    for p in pieces:
+                        p.emb = await asyncio.to_thread(backends.embedder.embed, p.samples)
+        for p in pieces:
+            p.speaker_id = active.tracker.assign(window.track, p.emb, p.t1 - p.t0)
+            p.samples = None  # the audio is on disk; a meeting's worth would not fit in memory
+        # Decoder times are relative to the window; clamp the odd word that runs past its end.
+        words = [
+            (round(min(max(window.t0 + a, window.t0), window.t1), 2), round(min(window.t0 + b, window.t1), 2), w)
+            for a, b, w in result.words
+        ]
+        active.decoded.append(Decoded(window.track, result.lang, words, pieces))
+        for speaker_id, run in runs(words, pieces, [p.speaker_id for p in pieces]):
+            self._commit(active, Segment(
+                id=len(active.segments) + 1,
+                t0=run[0][0],
+                t1=run[-1][1],
+                track=window.track,
+                speaker_id=speaker_id,
+                text=text_of(run),
+                lang=result.lang,
+                words=run,
+            ))
+        self._publish()
+
+    def _commit(self, active: _Active, seg: Segment) -> None:
+        speaker = active.tracker.speakers[seg.speaker_id]
         active.md.append_segment(seg)
         active.segments.append(seg)
-        active.recent.append({"t": seg.t0, "speaker": speaker.name, "text": text})
+        active.recent.append({"t": seg.t0, "speaker": speaker.name, "text": seg.text})
         self._emit("segment", {**seg.to_dict(), "meeting_id": active.meta.id, "speaker": speaker.name})
-        self._publish()
 
     async def _live_loop(self, active: _Active) -> None:
         """Every live_interval_s, refresh the live notes if new speech arrived since the last pass."""
@@ -545,14 +578,16 @@ class Daemon:
             active.error = active.error or active.recorder.error
             try:
                 # Feeds scheduled before the recorder joined its threads run before this point,
-                # so flushing and the sentinel below see every chunk.
-                for segmenter in active.segmenters.values():
+                # so flushing and the sentinel below see every chunk and close every window.
+                for track, segmenter in active.segmenters.items():
                     for chunk in segmenter.flush():
-                        active.chunks.put_nowait(chunk)
+                        self._handle_chunk(active, chunk)
+                    self._queue(active, active.windowers[track].flush())
             finally:
-                active.chunks.put_nowait(None)  # always, or the transcriber waits forever
+                active.windows.put_nowait(None)  # always, or the transcriber waits forever
             with timed("stop.drain") as f:
-                # Transcribes whatever was still queued, and lets a running live-notes call end.
+                # Decodes whatever was still queued, and lets a running live-notes call end.
+                # These are the meeting's last Whisper calls.
                 if active.worker is not None:
                     await active.worker
                 if active.live is not None:
@@ -578,7 +613,7 @@ class Daemon:
 
         # The recording is saved and a new one may start; the rest follows in the background.
         try:
-            await self._polish(md, t_stop)
+            await self._polish(md, t_stop, active.decoded)
         except Exception as e:  # the live transcript is still there; notes come from it
             log.exception("refining %s failed", meta.id)
             self._error = f"refine failed: {e}"
@@ -601,21 +636,32 @@ class Daemon:
         await self._release_llm_if_idle()
         self._publish()
 
-    async def _polish(self, md: MeetingDirLike, t_stop: float | None = None) -> None:
-        """Refine the saved transcript from the audio, then add English, then store both.
+    async def _polish(
+        self, md: MeetingDirLike, t_stop: float | None = None, decoded: list[Decoded] | None = None
+    ) -> None:
+        """Fix the speakers, then add English, then store both.
 
-        Always starts from the live transcript, so running it again (the `refine` command)
-        gives the same result instead of refining a refinement. `t_stop` (monotonic) logs
-        how long after the stop each pass finished.
+        At stop, `decoded` holds the live windows: they are relabeled on the CPU and nothing is
+        decoded again. Without it (the `refine` command) the saved audio is re-transcribed.
+        Either way it starts from the live transcript, so running it again gives the same
+        result instead of refining a refinement. `t_stop` (monotonic) logs how long after the
+        stop each pass finished.
         """
         backends = self._require()
-        if backends.refine is None and backends.translate is None:
+        fix = backends.relabel if decoded is not None else backends.refine
+        if fix is None and backends.translate is None:
             return
         meta, segments = await asyncio.to_thread(lambda: (md.meta(), md.live_segments()))
         if not segments:
             return
         speakers = dict(meta.speakers)
-        if backends.refine is not None:
+        if decoded is not None and backends.relabel is not None:
+            with self._busy_as("relabeling speakers"), timed("relabel", windows=len(decoded)) as f:
+                segments, speakers = await asyncio.to_thread(backends.relabel, decoded, speakers)
+                f["segments"] = len(segments)
+            if t_stop is not None:
+                log_stage("stop.to_refined", time.monotonic() - t_stop)
+        elif decoded is None and backends.refine is not None:
             async with self._stt_lock:
                 with self._busy_as("refining transcript"), timed("refine", segments=len(segments)) as f:
                     segments, speakers = await asyncio.to_thread(
@@ -990,6 +1036,13 @@ def load_backends(cfg: Config) -> Backends:
         langs = cfg.stt.languages if cfg.stt.language == "auto" else [cfg.stt.language]
         return refine.refine(audio, segments, live, transcriber, embedder, cfg.speakers, langs, voicebook)
 
+    def relabel_meeting(
+        decoded: list[Decoded], live: dict[str, Speaker]
+    ) -> tuple[list[Segment], dict[str, Speaker]]:
+        from meetscribe import refine
+
+        return refine.relabel(decoded, live, cfg.speakers, voicebook)
+
     return Backends(
         new_recorder=lambda out_dir, on_audio, replay_dir, realtime: capture.Recorder(
             cfg, out_dir, on_audio, replay_dir, realtime
@@ -1002,6 +1055,7 @@ def load_backends(cfg: Config) -> Backends:
         store=store_mod.Store(cfg),
         close=summarizer.close,
         release_llm=summarizer.close,
+        relabel=relabel_meeting,
         refine=refine_meeting,
         translate=summarizer.translate,
     )

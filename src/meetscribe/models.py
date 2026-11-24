@@ -15,6 +15,9 @@ NotesKind = Literal["live", "final"]
 
 ME_SPEAKER_ID = "me"
 
+# One decoded word: (t0, t1, text), times in meeting seconds like a Segment's.
+Word = tuple[float, float, str]
+
 
 @dataclass
 class Segment:
@@ -28,6 +31,8 @@ class Segment:
     # Set by the end-of-meeting English pass: "" means filler, None means not translated yet.
     text_en: str | None = None
     untranslated: bool = False  # the English pass failed; text_en is the original text
+    # Word timings from the decoder. Empty for meetings recorded before words were kept.
+    words: list[Word] = field(default_factory=list)
 
     @property
     def english(self) -> str:
@@ -42,6 +47,7 @@ class Segment:
         return cls(
             **{k: d.get(k) for k in ("id", "t0", "t1", "track", "speaker_id", "text", "lang", "text_en")},
             untranslated=bool(d.get("untranslated", False)),
+            words=[(float(w[0]), float(w[1]), str(w[2])) for w in d.get("words") or []],
         )
 
 

@@ -93,6 +93,22 @@ def test_append_then_read_segments_in_order(store):
     assert got[1].text == "line separator"
 
 
+def test_word_timings_round_trip_and_old_lines_without_them_still_load(store):
+    md = store.create_meeting("t", _ts(2026, 11, 12, 10, 0), "Raja")
+    seg = _seg(1, 3.0, "haan bilkul")
+    seg.words = [(3.0, 3.4, "haan"), (3.5, 4.1, "bilkul")]
+    md.append_segment(seg)
+    with (md.path / "transcript.jsonl").open("a", encoding="utf-8") as f:
+        # A line written before word timings were kept.
+        f.write('{"id": 2, "t0": 6.0, "t1": 8.0, "track": "me", "speaker_id": "me", "text": "old", "lang": "en"}\n')
+
+    got = md.segments()
+
+    assert json.loads((md.path / "transcript.jsonl").read_text().splitlines()[0])["words"][0] == [3.0, 3.4, "haan"]
+    assert got[0].words == [(3.0, 3.4, "haan"), (3.5, 4.1, "bilkul")]
+    assert got[1].text == "old" and got[1].words == []
+
+
 def test_torn_last_line_is_skipped_and_next_append_survives(store):
     md = store.create_meeting("t", _ts(2026, 11, 12, 10, 0), "Raja")
     md.append_segment(_seg(0, 0.0))

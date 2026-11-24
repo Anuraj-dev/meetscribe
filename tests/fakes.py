@@ -1,7 +1,8 @@
 """In-memory stand-ins for the pipeline modules, so the daemon runs without audio, models or ffmpeg.
 
 Speakers are simulated by `voice(index)`: the first sample names the voice, FakeEmbedder returns a
-one-hot embedding for it, and FakeTracker clusters on that. The voicebook is a shared dict, which
+one-hot embedding for it, and FakeTracker clusters on that. `silence(s)` is a block FakeSegmenter
+treats as a pause. The voicebook is a shared dict, which
 mirrors how a remembered voice carries over between meetings.
 """
 
@@ -11,7 +12,7 @@ import copy
 import threading
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,13 @@ def voice(index: int, n: int = 1600) -> np.ndarray:
     return samples
 
 
+def silence(seconds: float) -> np.ndarray:
+    """An audio block with no speech in it (a negative first sample marks it)."""
+    samples = np.zeros(round(seconds * SR), dtype=np.float32)
+    samples[0] = -1.0
+    return samples
+
+
 @dataclass
 class FakeChunk:
     track: Track
@@ -41,7 +49,10 @@ class FakeChunk:
 
 
 class FakeSegmenter:
-    """Treats every fed block as one speech chunk. Nothing is ever pending, so flush is empty."""
+    """Treats every fed block as one speech chunk, except a `silence` block. Nothing is ever
+    pending, so flush is empty and speech is never open."""
+
+    in_speech = False
 
     def __init__(self, track: Track) -> None:
         self.track = track
@@ -52,6 +63,8 @@ class FakeSegmenter:
             return []
         t0 = self.t
         self.t += len(samples) / SR
+        if samples[0] < 0:
+            return []
         return [FakeChunk(self.track, t0, self.t, np.array(samples, copy=True))]
 
     def flush(self) -> list[FakeChunk]:
@@ -64,6 +77,14 @@ class FakeSttResult:
     lang: str | None = "en"
     avg_logprob: float = -0.1
     no_speech_prob: float = 0.0
+    words: list[tuple[float, float, str]] = field(default_factory=list)
+
+
+def spread(text: str, duration_s: float) -> list[tuple[float, float, str]]:
+    """`text`'s words as evenly spaced word timings over `duration_s`."""
+    words = text.split()
+    step = duration_s / max(len(words), 1)
+    return [(i * step, (i + 1) * step, w) for i, w in enumerate(words)]
 
 
 class FakeTranscriber:
@@ -78,9 +99,8 @@ class FakeTranscriber:
 
     def transcribe(self, samples: np.ndarray) -> FakeSttResult:
         self.calls += 1
-        if self.texts is None:
-            return FakeSttResult(text=f"line {self.calls}")
-        return FakeSttResult(text=self.texts[(self.calls - 1) % len(self.texts)])
+        text = f"line {self.calls}" if self.texts is None else self.texts[(self.calls - 1) % len(self.texts)]
+        return FakeSttResult(text=text, words=spread(text, len(samples) / SR))
 
 
 class FakeEmbedder:
@@ -175,9 +195,12 @@ class FakeRecorder:
     def error(self) -> str | None:
         return self._error
 
-    def emit(self, track: Track, samples: np.ndarray) -> None:
-        """Deliver one audio block as a capture reader thread would."""
+    def emit(self, track: Track, samples: np.ndarray, pause_s: float = 1.0) -> None:
+        """Deliver one audio block as a capture reader thread would, then `pause_s` of
+        silence; the default pause closes the decode window, so each block is one window."""
         self.on_audio(track, samples, 0)
+        if pause_s:
+            self.on_audio(track, silence(pause_s), 0)
 
     def finish_replay(self) -> None:
         self._done = True

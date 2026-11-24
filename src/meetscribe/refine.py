@@ -1,19 +1,19 @@
-"""End-of-meeting transcript refinement from the saved audio.
+"""End-of-meeting passes over a finished meeting's transcript.
 
-Live transcription works on VAD chunks, and remote speech arrives in pieces about one
-second long. That is too short for Whisper's language detection and for the decoder's
-context, and the live speaker tracker has to decide on each chunk alone. In the 2026-11-12
-meeting this produced 25 languages and 16 "speakers" for 2 remote people.
+`relabel` runs at every stop and is CPU only. The live pipeline already decoded each window
+once (see window.py) and embedded each remote piece once. The online tracker had to label
+each piece as it arrived; in the 2026-11-12 meeting that gave 16 "speakers" for 2 remote
+people. Once the meeting ends, the cached embeddings are clustered offline (average linkage
+over the whole meeting) and every word takes its piece's new voice. Pieces are clustered one
+by one, not as merged windows: a merged window can hold both remote people and pulls the
+voices together until they become one cluster.
 
-Once the meeting ends:
-1. Every remote chunk is embedded and the chunks are clustered offline (average linkage over
-   the whole meeting). Chunks are clustered one by one, not as merged windows: a merged window
-   can hold both remote people and pulls the voices together until they become one cluster.
-2. Consecutive chunks from the same voice are merged into windows of up to MAX_WINDOW_S.
-3. Each window is decoded in every allowed language and the most confident decode is kept.
-   Whisper's language detection called Hindi speech "en" in over half of the windows, and
-   decoding Hindi as English makes it invent English. Hindi decodes are byte-level Devanagari
-   and score higher per token, so English wins only when it really is English.
+`refine` is the explicit `meetscribe refine` command: it re-embeds and re-decodes the saved
+audio. Consecutive chunks from the same voice are merged into windows of up to MAX_WINDOW_S,
+and each window is decoded in every allowed language; the most confident decode is kept.
+Whisper's language detection called Hindi speech "en" in over half of the windows, and
+decoding Hindi as English makes it invent English. Hindi decodes are byte-level Devanagari
+and score higher per token, so English wins only when it really is English.
 """
 
 from __future__ import annotations
@@ -33,12 +33,11 @@ from meetscribe.models import ME_SPEAKER_ID, TRACKS, Segment, Speaker, Track
 from meetscribe.speakers import cluster
 from meetscribe.stt import SttResult
 from meetscribe.timing import log_stage, timed
+from meetscribe.window import GAP_S, MAX_WINDOW_S, Decoded, runs, text_of
 
 log = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
-GAP_S = 1.0  # same-voice speech closer than this joins one window
-MAX_WINDOW_S = 20.0  # Whisper decodes 30 s at most; leave room
 CLUSTER_STOP = 0.35  # average-linkage cosine; see speakers.cluster
 MIN_VOICE_S = 10.0  # a remote "voice" with less speech than this joins its nearest voice
 
@@ -105,10 +104,17 @@ def best_decode(transcriber: _Transcriber, samples: np.ndarray, languages: list[
 def voice_labels(
     remote: list[Segment], audio: np.ndarray, embedder: _Embedder, n: int | None
 ) -> tuple[list[int], dict[int, np.ndarray]]:
-    """A voice label per remote segment, and each voice's centroid. Segments too short to
-    embed take the label of the nearest embedded segment in time."""
+    """Embeds each remote segment from the audio, then `cluster_labels`."""
     with timed("refine.embed", segments=len(remote)):
         embs = [embedder.embed(audio[int(s.t0 * SAMPLE_RATE) : int(s.t1 * SAMPLE_RATE)]) for s in remote]
+    return cluster_labels(remote, embs, n)
+
+
+def cluster_labels(
+    remote: list[Segment], embs: list[np.ndarray | None], n: int | None
+) -> tuple[list[int], dict[int, np.ndarray]]:
+    """A voice label per remote segment, and each voice's centroid. Segments too short to
+    embed (None) take the label of the nearest embedded segment in time."""
     have = [i for i, e in enumerate(embs) if e is not None]
     if not have:
         return [0] * len(remote), {}
@@ -206,7 +212,11 @@ def refine(
         if r is None:
             continue
         sid = ME_SPEAKER_ID if w.track == "me" else ids[w.label]
-        out.append(Segment(id=len(out) + 1, t0=w.t0, t1=w.t1, track=w.track, speaker_id=sid, text=r.text.strip(), lang=r.lang))
+        words = [(round(w.t0 + a, 2), round(w.t0 + b, 2), t) for a, b, t in r.words]
+        out.append(Segment(
+            id=len(out) + 1, t0=w.t0, t1=w.t1, track=w.track, speaker_id=sid, text=r.text.strip(), lang=r.lang,
+            words=words,
+        ))
     log_stage(
         "refine.whisper", time.monotonic() - t0, windows=len(wins),
         decodes=decodes, audio_s=decoded_s,
@@ -214,4 +224,35 @@ def refine(
     used = {s.speaker_id for s in out} | {ME_SPEAKER_ID}
     speakers = {sid: sp for sid, sp in speakers.items() if sid in used}
     log.info("refined %d live segments into %d (%d remote voices)", len(live_segments), len(out), len(speakers) - 1)
+    return out, speakers
+
+
+def relabel(
+    decoded: list[Decoded],
+    live_speakers: dict[str, Speaker],
+    cfg: SpeakersConfig,
+    voicebook: _VoiceBook | None = None,
+) -> tuple[list[Segment], dict[str, Speaker]]:
+    """Re-cluster the live pieces' cached embeddings and rebuild the transcript from the
+    live words. No audio is read and nothing is decoded."""
+    pieces = [p for d in decoded if d.track == "others" for p in d.pieces]
+    # The voters for _speaker_ids: each piece with its live label and duration.
+    spans = [Segment(0, p.t0, p.t1, "others", p.speaker_id, "") for p in pieces]
+    with timed("relabel.cluster", pieces=len(pieces)) as f:
+        labels, centroids = cluster_labels(spans, [p.emb for p in pieces], cfg.expected_others or None)
+        f["voices"] = len(set(labels))
+    ids, speakers = _speaker_ids(spans, labels, centroids, live_speakers, voicebook, cfg)
+    sid_of = {id(p): ids[lab] for p, lab in zip(pieces, labels, strict=True)}
+
+    out: list[Segment] = []
+    for d in decoded:
+        speaker_of = [ME_SPEAKER_ID if d.track == "me" else sid_of[id(p)] for p in d.pieces]
+        for sid, words in runs(d.words, d.pieces, speaker_of):
+            out.append(Segment(0, words[0][0], words[-1][1], d.track, sid, text_of(words), d.lang, words=words))
+    out.sort(key=lambda s: (s.t0, s.track))
+    for i, seg in enumerate(out, 1):
+        seg.id = i
+    used = {s.speaker_id for s in out} | {ME_SPEAKER_ID}
+    speakers = {sid: sp for sid, sp in speakers.items() if sid in used}
+    log.info("relabeled %d windows into %d segments (%d remote voices)", len(decoded), len(out), len(speakers) - 1)
     return out, speakers

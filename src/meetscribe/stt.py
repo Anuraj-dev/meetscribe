@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -35,6 +35,9 @@ class SttResult:
     lang: str | None
     avg_logprob: float
     no_speech_prob: float
+    # (t0, t1, text) per word, seconds from the start of the decoded samples. Empty when
+    # the text was dropped.
+    words: list[tuple[float, float, str]] = field(default_factory=list)
 
 
 def _normalise(text: str) -> str:
@@ -121,9 +124,17 @@ class Transcriber:
             vad_filter=False,  # the Segmenter already did VAD
             initial_prompt=cfg.initial_prompt or None,
             hotwords=" ".join(cfg.keyterms) or None,
+            word_timestamps=True,
         )
         segs = list(segments)
-        text = " ".join(s.text.strip() for s in segs).strip()
+        words = [
+            (float(w.start), float(w.end), w.word.strip())
+            for s in segs
+            # A segment without word timings still counts, as one span.
+            for w in (s.words or [_SegmentWord(s.start, s.end, s.text)])
+            if w.word.strip()
+        ]
+        text = " ".join(w for _, _, w in words)
         if segs:
             # Aggregate conservatively: the worst no-speech and loop signals across segments.
             no_speech = max(s.no_speech_prob for s in segs)
@@ -140,4 +151,17 @@ class Transcriber:
             avg_logprob=avg_logprob,
             compression_ratio=compression,
         )
-        return SttResult(text=kept, lang=info.language, avg_logprob=avg_logprob, no_speech_prob=no_speech)
+        return SttResult(
+            text=kept,
+            lang=info.language,
+            avg_logprob=avg_logprob,
+            no_speech_prob=no_speech,
+            words=words if kept else [],
+        )
+
+
+@dataclass
+class _SegmentWord:
+    start: float
+    end: float
+    word: str

@@ -61,6 +61,11 @@ class Segmenter:
         self._pending = self._pending[usable:]
         return self._drain()
 
+    @property
+    def in_speech(self) -> bool:
+        """True while speech is open: its chunk comes out once the speech ends."""
+        return bool(self._vad.is_speech_detected())
+
     def flush(self) -> list[SpeechChunk]:
         """End of stream: emit any speech still open. Further feed() calls raise."""
         if self._flushed:

@@ -257,7 +257,7 @@ def test_mark_summarize_and_remembered_voice(tmp_path):
             await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
 
             reply = await call(cfg, "mark", note="decision")
-            assert reply["t"] == pytest.approx(1.0)
+            assert reply["t"] == pytest.approx(2.0)  # the second of speech, then emit's 1 s pause
 
             await call(cfg, "summarize")  # recording, so this is a live pass
             await until(lambda: world.summarizer.live_calls == [1])
@@ -283,7 +283,7 @@ def test_mark_summarize_and_remembered_voice(tmp_path):
         meta = world.store.dirs[mid1].meta()
         assert meta.speakers["s1"].name == "Priya K"
         assert [m.note for m in meta.marks] == ["decision"]
-        assert meta.marks[0].t == pytest.approx(1.0)
+        assert meta.marks[0].t == pytest.approx(2.0)
 
     run(body())
 
@@ -450,24 +450,31 @@ def test_a_subscriber_that_falls_behind_is_cut_off(tmp_path):
     assert queue.get_nowait() is None
 
 
-def test_finish_refines_translates_and_refine_reruns_from_the_live_transcript(tmp_path):
+def test_stop_relabels_without_whisper_and_refine_re_decodes(tmp_path):
     import dataclasses
 
     from meetscribe.models import Segment, Speaker
+    from meetscribe.window import Decoded, text_of
 
     cfg = make_cfg(tmp_path)
     backends, world = make_backends(tmp_path / "meetings", texts=["एक", "", "दो"])
+    calls_at_relabel: list[int] = []
     refine_inputs: list[list[str]] = []
+
+    def relabel(decoded: list[Decoded], speakers: dict[str, Speaker]):
+        calls_at_relabel.append(world.transcriber.calls)
+        words = [w for d in decoded if d.track == "others" for w in d.words]
+        merged = Segment(1, words[0][0], words[-1][1], "others", "s1", text_of(words), "hi", words=words)
+        return [merged], {"me": speakers["me"], "s1": Speaker("s1", "Speaker 1", "others")}
 
     def refine(audio_dir: Path, segments: list[Segment], speakers: dict[str, Speaker]):
         refine_inputs.append([s.text for s in segments])
-        merged = dataclasses.replace(segments[0], t1=segments[-1].t1, text=" ".join(s.text for s in segments))
-        return [merged], {"me": speakers["me"], "s1": Speaker("s1", "Speaker 1", "others")}
+        return segments, speakers
 
     def translate(segments: list[Segment], speakers: dict[str, Speaker]):
         return [dataclasses.replace(s, text_en=f"EN({s.text})") for s in segments]
 
-    backends.refine, backends.translate = refine, translate
+    backends.relabel, backends.refine, backends.translate = relabel, refine, translate
 
     async def body():
         async with serving(cfg, backends_loader(backends)):
@@ -475,20 +482,48 @@ def test_finish_refines_translates_and_refine_reruns_from_the_live_transcript(tm
             rec = world.recorders[0]
             rec.emit("others", voice(1))
             rec.emit("me", voice(0))
-            rec.emit("others", voice(2))
-            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            rec.emit("others", voice(2), pause_s=0)  # still open at stop: the drain decodes it
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
             await call(cfg, "stop")
             await wait_for_state(cfg, settled)
             md = world.store.dirs[mid]
+            # One Whisper call per live window, the drained one included, and none after it.
+            assert world.transcriber.calls == 3
+            assert calls_at_relabel == [3]
+            assert refine_inputs == []
             assert [s.english for s in md.segments()] == ["EN(एक दो)"]
             assert [s.text for s in md.live_segments()] == ["एक", "दो"]
+            assert md.segments()[0].words == [(0.0, 0.1, "एक"), (1.1, 1.2, "दो")]
             assert set(md.meta().speakers) == {"me", "s1"}
-            assert world.summarizer.final_calls == [1]  # notes were made from the refined transcript
+            assert world.summarizer.final_calls == [1]  # notes were made from the relabeled transcript
 
+            # The command is the explicit full pass: it goes to refine, from the live transcript.
             await call(cfg, "refine", meeting_id=mid)
             await until(lambda: len(world.summarizer.final_calls) == 2)
             await wait_for_state(cfg, settled)
-            assert refine_inputs == [["एक", "दो"], ["एक", "दो"]]  # both runs started from the live transcript
-            assert [s.english for s in md.segments()] == ["EN(एक दो)"]
+            assert refine_inputs == [["एक", "दो"]]
+            assert calls_at_relabel == [3]
+
+    run(body())
+
+
+def test_a_window_with_two_voices_commits_one_segment_per_voice(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings", texts=["a b c d"])
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            # Two voices 0.2 s apart share one decode window; each chunk is embedded alone.
+            rec.emit("others", voice(1, n=16000), pause_s=0.2)
+            rec.emit("others", voice(2, n=16000))
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            assert world.transcriber.calls == 1 and world.embedder.calls == 2
+            segs = world.store.dirs[mid].segments()
+            assert [(s.speaker_id, s.text) for s in segs] == [("s1", "a b"), ("s2", "c d")]
+            assert segs[1].t0 == pytest.approx(1.1) and segs[1].t1 == pytest.approx(2.2)
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
 
     run(body())
