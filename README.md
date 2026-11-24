@@ -100,6 +100,22 @@ meetscribe show ID --transcript
 
 Each meeting is a folder under `~/.local/share/meetscribe/meetings/` with `audio/`, `transcript.jsonl` and `meta.json`, plus the notes as `notes.md` and `notes.json`. The daemon log is `~/.local/share/meetscribe/daemon.log`.
 
+### Google Meet mute
+
+meetscribe records your OS microphone, which stays live when you mute in Google Meet. The Chrome extension in `extension/` tells meetscribe when your Meet mic is off, and mic speech from those stretches is left out of the transcript. Without the extension, everything you say is transcribed, as before.
+
+1. Open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked** and pick the `extension/` folder of this checkout.
+2. Check that the extension ID is `hjehfenajpcilameockomcmijnkegkpj`. The `key` in `manifest.json` fixes it.
+3. Register the native messaging host, then restart Chrome:
+
+   ```sh
+   uv run meetscribe native-host install
+   ```
+
+   This writes `~/.config/google-chrome/NativeMessagingHosts/com.meetscribe.host.json` and a `native-host` launcher in `~/.local/share/meetscribe/`. The launcher runs the Python that ran `install`, so run it again if you move the checkout.
+
+The daemon log shows `meet abc-defg-hij: mic muted at 12.3s` on each change and `dropped mic speech …: muted in Meet` for each skipped chunk. `meetscribe status --json` shows the current state under `meet`. If Chrome stops reporting for 6 seconds, meetscribe keeps your speech again. The muted audio is still saved in `audio/me.ogg`.
+
 ### Tests
 
 ```sh
