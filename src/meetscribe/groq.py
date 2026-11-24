@@ -47,6 +47,8 @@ class GroqChat:
         self.model = model
         self.timeout_s = timeout_s
         self.sleep = time.sleep  # replaced in tests
+        self.calls = 0  # requests sent, and how many came back 429; read for stage timing
+        self.rate_limited = 0
 
     def chat_json(self, messages: list[dict], think: bool) -> dict:
         """One JSON-mode completion. Temperature 0 and hidden reasoning, as in voisu's
@@ -63,10 +65,13 @@ class GroqChat:
         }
         headers = {"Authorization": f"Bearer {api_key()}"}
         for attempt in range(RATE_LIMIT_RETRIES + 1):
+            self.calls += 1
             try:
                 r = httpx.post(ENDPOINT, json=body, headers=headers, timeout=self.timeout_s)
             except httpx.HTTPError as e:
                 raise GroqUnavailable(f"Groq request failed: {type(e).__name__}") from e
+            if r.status_code == 429:
+                self.rate_limited += 1
             if r.status_code != 429 or attempt == RATE_LIMIT_RETRIES:
                 break
             # A long meeting's parts go out back to back and hit the per-minute token limit;

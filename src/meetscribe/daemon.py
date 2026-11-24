@@ -30,6 +30,7 @@ from meetscribe import ipc
 from meetscribe.config import Config
 from meetscribe.ipc import CommandError, Connection, Msg
 from meetscribe.models import TRACKS, Mark, MeetingMeta, Notes, NotesKind, Segment, Speaker, Track
+from meetscribe.timing import log_stage, timed
 
 if TYPE_CHECKING:
     from meetscribe.segmenter import SpeechChunk
@@ -530,9 +531,11 @@ class Daemon:
     async def _finish(self, active: _Active) -> None:
         """Drain and save the meeting, free the daemon for the next one, then write final notes."""
         md, meta = active.md, active.meta
+        t_stop = time.monotonic()
         try:
             try:
-                await asyncio.to_thread(active.recorder.stop)
+                with timed("stop.recorder"):
+                    await asyncio.to_thread(active.recorder.stop)
             except Exception as e:
                 active.error = active.error or f"capture stop failed: {e}"
             active.error = active.error or active.recorder.error
@@ -544,10 +547,12 @@ class Daemon:
                         active.chunks.put_nowait(chunk)
             finally:
                 active.chunks.put_nowait(None)  # always, or the transcriber waits forever
-            if active.worker is not None:
-                await active.worker
-            if active.live is not None:
-                await active.live
+            with timed("stop.drain", segments=len(active.segments)):
+                # Transcribes whatever was still queued, and lets a running live-notes call end.
+                if active.worker is not None:
+                    await active.worker
+                if active.live is not None:
+                    await active.live
 
             meta.ended_at = meta.started_at + self._elapsed(active) if active.replay else time.time()
             meta.speakers = dict(active.tracker.speakers)
@@ -556,6 +561,7 @@ class Daemon:
             meta.error = active.error
             md.save_meta(meta)
             self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": None}
+            log_stage("stop.saved", time.monotonic() - t_stop)
         except Exception as e:
             log.exception("finishing meeting %s failed", meta.id)
             self._error = f"finishing meeting failed: {e}"
@@ -567,7 +573,7 @@ class Daemon:
 
         # The recording is saved and a new one may start; the rest follows in the background.
         try:
-            await self._polish(md)
+            await self._polish(md, t_stop)
         except Exception as e:  # the live transcript is still there; notes come from it
             log.exception("refining %s failed", meta.id)
             self._error = f"refine failed: {e}"
@@ -582,6 +588,7 @@ class Daemon:
                 fresh = md.meta()  # re-read: _polish may have saved new speakers
                 fresh.error = fresh.error or f"final notes failed: {e}"
                 md.save_meta(fresh)
+        log_stage("stop.to_final_notes", time.monotonic() - t_stop)
         self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
         self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
         if active.error and self._active is None:
@@ -589,11 +596,12 @@ class Daemon:
         await self._release_llm_if_idle()
         self._publish()
 
-    async def _polish(self, md: MeetingDirLike) -> None:
+    async def _polish(self, md: MeetingDirLike, t_stop: float | None = None) -> None:
         """Refine the saved transcript from the audio, then add English, then store both.
 
         Always starts from the live transcript, so running it again (the `refine` command)
-        gives the same result instead of refining a refinement.
+        gives the same result instead of refining a refinement. `t_stop` (monotonic) logs
+        how long after the stop each pass finished.
         """
         backends = self._require()
         if backends.refine is None and backends.translate is None:
@@ -604,14 +612,19 @@ class Daemon:
         speakers = dict(meta.speakers)
         if backends.refine is not None:
             async with self._stt_lock:
-                with self._busy_as("refining transcript"):
+                with self._busy_as("refining transcript"), timed("refine", segments=len(segments)) as f:
                     segments, speakers = await asyncio.to_thread(
                         backends.refine, md.audio_dir(), segments, speakers
                     )
+                    f["refined"] = len(segments)
+            if t_stop is not None:
+                log_stage("stop.to_refined", time.monotonic() - t_stop)
         if backends.translate is not None and segments:
             async with self._llm_lock:
                 with self._busy_as("translating"):
                     segments = await asyncio.to_thread(backends.translate, segments, speakers)
+            if t_stop is not None:
+                log_stage("stop.to_english", time.monotonic() - t_stop)
 
         def store() -> None:
             md.replace_segments(segments)
@@ -865,13 +878,20 @@ class _LlmSummarizer:
         self._summarize = summarize
         self._server = llm.LlamaServer(cfg.llm, cfg.log_path)
         self._cloud = None
+        self._calls = 0  # local chat calls; the LLM lock keeps their use sequential
         if cfg.notes.backend == "groq":
             from meetscribe import groq
 
             self._cloud = groq.GroqChat(cfg.notes.groq_model)
 
     def _chat(self, messages: list[dict], think: bool) -> str:
+        self._calls += 1
         return self._server.chat(messages, think)
+
+    def _usage(self) -> tuple[int, int, int]:
+        """(local calls, cloud calls, cloud 429s) so far, for stage timing."""
+        cloud = self._cloud
+        return self._calls, cloud.calls if cloud else 0, cloud.rate_limited if cloud else 0
 
     def _cloud_notes(
         self, kind: str, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str, think: bool
@@ -898,13 +918,21 @@ class _LlmSummarizer:
         return dataclasses.replace(notes, model=notes.model or self._server.model_name)
 
     def final(self, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str) -> Notes:
-        cloud = self._cloud_notes("final", segments, speakers, marks, title, think=self._cfg.notes.final_think)
-        if cloud is not None:
-            return cloud
-        notes = self._summarize.final_notes(
-            self._chat, segments, speakers, marks, title, think=self._cfg.notes.final_think
-        )
-        return dataclasses.replace(notes, model=self._server.model_name)
+        before = self._usage()
+        with timed("notes.final", backend=self._cfg.notes.backend) as f:
+            try:
+                cloud = self._cloud_notes("final", segments, speakers, marks, title, think=self._cfg.notes.final_think)
+                if cloud is not None:
+                    return cloud
+                if self._cloud is not None:
+                    f["backend"] = "groq->local"
+                notes = self._summarize.final_notes(
+                    self._chat, segments, speakers, marks, title, think=self._cfg.notes.final_think
+                )
+                return dataclasses.replace(notes, model=self._server.model_name)
+            finally:
+                local, cloud_calls, retries = (a - b for a, b in zip(self._usage(), before, strict=True))
+                f.update(local_calls=local, cloud_calls=cloud_calls, retries_429=retries)
 
     def translate(self, segments: list[Segment], speakers: dict[str, Speaker]) -> list[Segment]:
         """Adds English to every segment. Names in the meeting and cfg.stt.keyterms form the glossary."""
@@ -915,9 +943,12 @@ class _LlmSummarizer:
             return sp.name if sp else seg.speaker_id
 
         glossary = list(dict.fromkeys([*(sp.name for sp in speakers.values() if sp.named), *self._cfg.stt.keyterms]))
-        english = translate.to_english(
-            self._chat, [translate.Line(name(s), s.text) for s in segments], glossary
-        )
+        calls = self._calls
+        with timed("translate", lines=len(segments)) as f:
+            english = translate.to_english(
+                self._chat, [translate.Line(name(s), s.text) for s in segments], glossary
+            )
+            f.update(calls=self._calls - calls, untranslated=sum(e.untranslated for e in english))
         return [
             dataclasses.replace(s, text_en=e.text, untranslated=e.untranslated)
             for s, e in zip(segments, english, strict=True)
@@ -948,7 +979,9 @@ def load_backends(cfg: Config) -> Backends:
         for track in TRACKS:
             path = audio_dir / f"{track}.ogg"
             # A missing track (e.g. the mic was off) is silence: nothing in it gets decoded.
-            audio[track] = refine.decode_audio(path) if path.exists() else np.zeros(0, dtype=np.float32)
+            with timed("refine.decode", track=track) as f:
+                audio[track] = refine.decode_audio(path) if path.exists() else np.zeros(0, dtype=np.float32)
+                f["audio_s"] = len(audio[track]) / 16000
         langs = cfg.stt.languages if cfg.stt.language == "auto" else [cfg.stt.language]
         return refine.refine(audio, segments, live, transcriber, embedder, cfg.speakers, langs, voicebook)
 

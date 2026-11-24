@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +32,7 @@ from meetscribe.config import SpeakersConfig
 from meetscribe.models import ME_SPEAKER_ID, TRACKS, Segment, Speaker, Track
 from meetscribe.speakers import cluster
 from meetscribe.stt import SttResult
+from meetscribe.timing import log_stage, timed
 
 log = logging.getLogger(__name__)
 
@@ -105,17 +107,20 @@ def voice_labels(
 ) -> tuple[list[int], dict[int, np.ndarray]]:
     """A voice label per remote segment, and each voice's centroid. Segments too short to
     embed take the label of the nearest embedded segment in time."""
-    embs = [embedder.embed(audio[int(s.t0 * SAMPLE_RATE) : int(s.t1 * SAMPLE_RATE)]) for s in remote]
+    with timed("refine.embed", segments=len(remote)):
+        embs = [embedder.embed(audio[int(s.t0 * SAMPLE_RATE) : int(s.t1 * SAMPLE_RATE)]) for s in remote]
     have = [i for i, e in enumerate(embs) if e is not None]
     if not have:
         return [0] * len(remote), {}
-    found = cluster(
-        np.stack([embs[i] for i in have]),
-        np.array([remote[i].t1 - remote[i].t0 for i in have]),
-        stop=CLUSTER_STOP,
-        min_weight=MIN_VOICE_S,
-        n=n,
-    )
+    with timed("refine.cluster", embedded=len(have)) as f:
+        found = cluster(
+            np.stack([embs[i] for i in have]),
+            np.array([remote[i].t1 - remote[i].t0 for i in have]),
+            stop=CLUSTER_STOP,
+            min_weight=MIN_VOICE_S,
+            n=n,
+        )
+        f["voices"] = len(set(found.tolist()))
     labels = [-1] * len(remote)
     for i, lab in zip(have, found, strict=True):
         labels[i] = int(lab)
@@ -191,13 +196,21 @@ def refine(
 
     wins = windows(live_segments, [label_of.get(id(s), -1) for s in live_segments])
     out: list[Segment] = []
+    t0, decodes, decoded_s = time.monotonic(), 0, 0.0
     for w in wins:
         x = audio[w.track][int(w.t0 * SAMPLE_RATE) : int(w.t1 * SAMPLE_RATE)]
+        if x.size:  # best_decode runs one Whisper decode per allowed language
+            decodes += max(1, len(languages))
+            decoded_s += x.size / SAMPLE_RATE * max(1, len(languages))
         r = best_decode(transcriber, x, languages) if x.size else None
         if r is None:
             continue
         sid = ME_SPEAKER_ID if w.track == "me" else ids[w.label]
         out.append(Segment(id=len(out) + 1, t0=w.t0, t1=w.t1, track=w.track, speaker_id=sid, text=r.text.strip(), lang=r.lang))
+    log_stage(
+        "refine.whisper", time.monotonic() - t0, windows=len(wins),
+        decodes=decodes, audio_s=decoded_s,
+    )
     used = {s.speaker_id for s in out} | {ME_SPEAKER_ID}
     speakers = {sid: sp for sid, sp in speakers.items() if sid in used}
     log.info("refined %d live segments into %d (%d remote voices)", len(live_segments), len(out), len(speakers) - 1)
