@@ -129,7 +129,7 @@ meetscribe records your OS microphone, which stays live when you mute in Google 
 
    This writes `~/.config/google-chrome/NativeMessagingHosts/com.meetscribe.host.json` and a `native-host` launcher in `~/.local/share/meetscribe/`. The launcher runs the Python that ran `install`, so run it again if you move the checkout.
 
-The daemon log shows `meet abc-defg-hij: mic muted at 12.3s` on each change and `dropped mic speech …: muted in Meet` for each skipped chunk. `meetscribe status --json` shows the current state under `meet`. If Chrome stops reporting for 6 seconds, meetscribe keeps your speech again. The muted audio is still saved in `audio/me.ogg`.
+The daemon log shows `meet abc-defg-hij: mic muted at 12.3s` on each change and `dropped mic speech …: muted in Meet` for each skipped chunk. `meetscribe status --json` shows the current state under `meet`. If Chrome stops reporting for 6 seconds, meetscribe keeps your speech again. If two Meet tabs are in calls and disagree, speech is kept. The muted audio is still saved in `audio/me.ogg`, but `meetscribe refine` and replays skip it. The extension reads Meet's English labels, so with Meet in another language your speech is always kept.
 
 ### Tests
 

@@ -27,7 +27,8 @@ edits, is `config.py` (`Config`, `load_config`), `models.py` (`Segment`, `Speake
 ```
 ~/.local/share/meetscribe/
   meetings/<id>/            id = "YYYY-MM-DD_HHMM" or "YYYY-MM-DD_HHMM-<slug>", "-2"... if taken
-    meta.json               MeetingMeta.to_dict(); written atomically (tmp + os.replace)
+    meta.json               MeetingMeta.to_dict(); written atomically (tmp + os.replace).
+                            muted_spans: mic [t0, t1] dropped as muted in Meet
     transcript.jsonl        one Segment.to_dict() per line, appended in t0 order
     screen_events.jsonl     Meet extension reports, one {"t", "received_at", "event"} per line
     audio/me.ogg            Opus, written by ffmpeg while recording
@@ -122,6 +123,9 @@ class Transcriber:
     # RMS is low or the text is the whole output for a < 2 s chunk; drop if no_speech_prob > 0.6
     # and avg_logprob < -1.0; drop if compression_ratio > 2.4 (repetition loops).
     # The rules run per faster-whisper segment, so one bad segment drops only its own words.
+    # faster-whisper gives every segment of a decode the same scores, so the loop check uses the
+    # segment's own text, avg_logprob is the mean log word probability, and the < 2 s rule only
+    # applies when the segment is the whole decode. no_speech_prob is per decode.
 ```
 
 ### window.py
@@ -318,19 +322,24 @@ when the page could not read the mic button.
 The daemon (`meet.MuteTimeline`) places each event at its arrival time, measured in seconds of
 audio fed on the mic track, which is the clock speech chunks use. `ts` is the browser's
 `Date.now()` and is only stored. Every accepted event is appended to `screen_events.jsonl` as
-`{"t": <mic seconds>, "received_at": <epoch s>, "event": {...}}`. Events while not recording
-are answered `accepted: false` and not stored.
+`{"t": <mic seconds>, "received_at": <epoch s>, "event": {...}}`. Events while not recording,
+or during a replay, are answered `accepted: false` and not stored. The daemon still keeps the
+latest in-call report per tab while idle, and a meeting that starts within 6 s of one begins
+with it at 0 s, so starting while already muted is gated before the next heartbeat.
 
 Gating, in `_handle_chunk`: a `me` chunk with at least half of `[t0, t1]` inside a muted span
-is dropped before Whisper and never saved. A muted report covers the timeline until the next
-report, and at most 6 s past it, so if heartbeats stop the gate opens by itself. No report,
-`muted: null`, or `in_call: false` keeps speech as before. `in_call: false` from a different
-`session` than the tracked call is ignored. No pad is added after unmuting: the audio clock
-lags the wall clock by capture buffering, so the unmute already lands slightly early.
+is dropped before Whisper and its `[t0, t1]` is added to `meta.muted_spans`. Each tab
+(`session`) is tracked on its own, and the mic counts as muted only while every tab still in
+a call says muted: two tabs that disagree keep speech. A tab stops counting 6 s after its last
+report, on the mic clock and on the wall clock (checked as audio arrives), so neither a silent
+extension nor a stalled mic stretches a mute. No report, `muted: null`, or `in_call: false`
+keeps speech as before. No pad is added after unmuting: the audio clock lags the wall clock by
+capture buffering, so the unmute already lands slightly early.
 
-Limits: the muted audio is still in `audio/me.ogg`. The stop path never decodes again, so
-dropped chunks stay out. The explicit `meetscribe refine` re-decodes inside live segment
-windows; a very short muted chunk within 1 s of kept speech can be merged back into one.
+Limits: the muted audio is still in `audio/me.ogg`. Anything that decodes it again skips
+`meta.muted_spans`: `meetscribe refine` zeroes those spans before Whisper, and a replay of a
+saved meeting gates its mic track with them. The mic button is found by an English
+`aria-label`; with Meet in another language `muted` is null and speech is kept.
 
 ### tui/  (owner: TUI worker)
 A Textual app: `meetscribe.tui.app:MeetscribeApp(cfg)`. Live data comes over `subscribe`
