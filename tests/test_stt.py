@@ -121,42 +121,66 @@ def test_echoes_prompt_flags_a_run_copied_from_the_prompt():
     assert not echoes_prompt("", prompt)
 
 
-def _seg(t0: float, t1: float, text: str, **over):
+def _seg(t0: float, t1: float, text: str, prob: float = 0.9, **over):
     from types import SimpleNamespace
 
     words = text.split()
     step = (t1 - t0) / len(words)
+    # faster-whisper gives every segment of one decode the same three scores; tests pass the
+    # window's values, as the real decoder does.
     fields = dict(no_speech_prob=0.01, avg_logprob=-0.2, compression_ratio=1.2)
     fields.update(over)
     return SimpleNamespace(
         start=t0,
         end=t1,
         text=text,
-        words=[SimpleNamespace(start=t0 + i * step, end=t0 + (i + 1) * step, word=f" {w}") for i, w in enumerate(words)],
+        words=[
+            SimpleNamespace(start=t0 + i * step, end=t0 + (i + 1) * step, word=f" {w}", probability=prob)
+            for i, w in enumerate(words)
+        ],
         **fields,
     )
 
 
-def test_one_bad_segment_in_a_window_keeps_the_good_segments():
+def _transcribe(segs, samples):
     from types import SimpleNamespace
 
     from meetscribe.config import SttConfig
     from meetscribe.stt import Transcriber
 
-    segs = [
-        _seg(0.0, 4.0, "haan deploy ho gaya"),
-        _seg(4.0, 12.0, "no no no no no no no no", compression_ratio=3.4),  # a loop
-        _seg(12.0, 13.0, "Thank you."),  # a stock hallucination over the padded silence
-        _seg(14.0, 18.0, "ab logs check karo"),
-    ]
     model = SimpleNamespace(transcribe=lambda *a, **k: (iter(segs), SimpleNamespace(language="en")))
     tr = Transcriber.__new__(Transcriber)  # no GPU: the decoder is faked
     tr._cfg, tr._model = SttConfig(), model
+    return tr.transcribe(samples)
+
+
+def test_one_bad_segment_in_a_window_keeps_the_good_segments():
+    # The loop pushes the window's shared compression ratio over the limit; only the loop goes.
+    shared = dict(compression_ratio=3.4)
+    segs = [
+        _seg(0.0, 4.0, "haan deploy ho gaya", **shared),
+        _seg(4.0, 12.0, " ".join(["theek hai"] * 20), **shared),  # a loop
+        _seg(12.0, 13.0, "Thank you.", **shared),  # a stock hallucination over the padded silence
+        _seg(14.0, 18.0, "ab logs check karo", **shared),
+    ]
     samples = np.full(18 * SR, 0.2, dtype=np.float32)
     samples[12 * SR : 13 * SR] = 0.0  # the "Thank you." span is silent; the rest is loud
 
-    result = tr.transcribe(samples)
+    result = _transcribe(segs, samples)
 
     assert result.text == "haan deploy ho gaya ab logs check karo"
     assert [w for _, _, w in result.words] == result.text.split()
     assert result.words[0][0] == 0.0 and result.words[-1][1] == 18.0
+
+
+def test_a_loud_short_thank_you_between_speech_is_kept_but_alone_is_dropped():
+    loud = np.full(6 * SR, 0.2, dtype=np.float32)
+    segs = [_seg(0.0, 2.5, "haan theek hai"), _seg(2.5, 3.5, "Thank you."), _seg(3.5, 6.0, "chalo milte hain")]
+    assert _transcribe(segs, loud).text == "haan theek hai Thank you. chalo milte hain"
+    assert _transcribe([_seg(0.0, 1.0, "Thank you.")], loud[: 2 * SR]).text == ""
+
+
+def test_low_confidence_is_judged_per_segment():
+    # High no_speech for the whole decode; only the segment whose own words are unsure goes.
+    segs = [_seg(0.0, 3.0, "haan deploy ho gaya", no_speech_prob=0.8), _seg(3.0, 6.0, "kuch bhi", prob=0.1, no_speech_prob=0.8)]
+    assert _transcribe(segs, np.full(6 * SR, 0.2, dtype=np.float32)).text == "haan deploy ho gaya"
