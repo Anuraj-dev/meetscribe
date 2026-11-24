@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from meetscribe import ipc
@@ -659,6 +660,41 @@ def test_refine_skips_the_saved_muted_spans(tmp_path):
             await until(lambda: bool(seen))
             await wait_for_state(cfg, settled)
         assert seen == [[[0.0, 1.0]]]
+
+    run(body())
+
+
+def test_a_replay_feeds_the_source_meetings_muted_spans_as_silence(tmp_path):
+    import json
+
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    source = tmp_path / "source"
+    (source / "audio").mkdir(parents=True)
+    # Only muted_spans is read: an odd value elsewhere must not break the replay.
+    (source / "meta.json").write_text(json.dumps({"speakers": None, "muted_spans": [[0.05, 0.1]]}))
+    fed: list[np.ndarray] = []
+    new_segmenter = backends.new_segmenter
+
+    def spy(track):
+        seg = new_segmenter(track)
+        if track == "me":
+            feed = seg.feed
+            seg.feed = lambda samples: (fed.append(np.array(samples)), feed(samples))[1]
+        return seg
+
+    backends.new_segmenter = spy
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            mid = (await call(cfg, "start", replay=str(source / "audio"), realtime=False))["meeting_id"]
+            world.recorders[0].emit("me", np.ones(1600, dtype=np.float32))
+            await until(lambda: bool(fed))
+            world.recorders[0].finish_replay()
+            await wait_for_state(cfg, settled)
+        assert world.store.dirs[mid].meta().muted_spans == [[0.05, 0.1]]
+        block = fed[0]
+        assert block[:800].min() == 1.0 and block[800:].max() == 0.0
 
     run(body())
 

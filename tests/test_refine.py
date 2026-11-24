@@ -245,6 +245,27 @@ def test_relabel_with_no_remote_speech_keeps_the_me_track():
     assert set(speakers) == {"me"}
 
 
+def test_a_fresh_id_never_repeats_an_id_merged_away_at_stop():
+    from meetscribe.config import SpeakersConfig
+    from meetscribe.refine import _speaker_ids
+
+    # The stop merged s2 into s1, so the table has no s2, but the live transcript still does.
+    live = {"me": Speaker("me", "Me", "me", True), "s1": Speaker("s1", "Speaker 1", "others", False)}
+    remote = [Segment(1, 0.0, 30.0, "others", "s1", ""), Segment(2, 30.0, 40.0, "others", "s2", ""),
+              Segment(3, 40.0, 50.0, "others", "s1", "")]
+    ids, _ = _speaker_ids(remote, [0, 1, 2], {}, live, None, SpeakersConfig())
+    assert len(set(ids.values())) == 3
+
+
+def test_refine_borrows_the_ids_given_since_the_stop():
+    from meetscribe.refine import borrow_speaker_ids
+
+    live = [Segment(1, 0.0, 10.0, "others", "s1", ""), Segment(2, 10.0, 20.0, "others", "s1", ""),
+            Segment(3, 5.0, 6.0, "me", "me", "")]
+    current = [Segment(1, 0.0, 9.0, "others", "s1", ""), Segment(2, 9.5, 21.0, "others", "s3", "")]
+    assert [s.speaker_id for s in borrow_speaker_ids(live, current)] == ["s1", "s3", "me"]
+
+
 def test_a_stray_second_of_a_named_id_does_not_carry_the_name_to_another_voice():
     from meetscribe.config import SpeakersConfig
     from meetscribe.refine import _speaker_ids

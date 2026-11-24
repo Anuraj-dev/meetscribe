@@ -486,6 +486,13 @@ def test_cloud_notes_unknown_attribution_is_left_off_not_kept():
     assert section(md, "Decisions") == "- Ship it. [00:00:21]\n"
 
 
+def test_cloud_notes_without_a_tldr_are_refused_so_local_notes_take_over():
+    from meetscribe.summarize import UnusableReply, cloud_notes
+
+    with pytest.raises(UnusableReply):
+        cloud_notes(FakeJsonChat({}), "live", CLOUD_SEGS, SPEAKERS, [], "", think=False)
+
+
 def test_cloud_notes_empty_meeting_makes_no_call():
     from meetscribe.summarize import cloud_notes
 

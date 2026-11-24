@@ -127,8 +127,11 @@ def test_a_mute_ends_on_the_wall_clock_when_the_mic_stalls():
     assert tl.current(now=111.0) is None
 
 
-def test_known_spans_are_muted_without_reports():
+def test_a_mute_that_expires_ends_at_its_own_tabs_deadline():
     tl = MuteTimeline()
-    tl.add_span(3.0, 5.0)
-    assert tl.muted_share(3.0, 5.0) == 1.0
-    assert tl.spans() == [(3.0, 5.0)]
+    tl.report(0.0, ev(muted=True, session="a"), now=100.0)
+    tl.report(0.0, ev(muted=True, session="b"), now=100.0)
+    # Tab b leaving later must not stretch tab a's mute past a's own last report + 6 s.
+    tl.report(5.0, ev(in_call=False, muted=None, session="b"), now=105.0)
+    tl.expire(6.5, now=106.5)
+    assert tl.spans() == [(0.0, 6.0)]

@@ -153,6 +153,8 @@ class _Active:
     fed: dict[Track, float] = field(default_factory=lambda: {t: 0.0 for t in TRACKS})  # audio seconds per track
     live_seen: int = 0
     meet: MuteTimeline = field(default_factory=MuteTimeline)  # Meet mic state from the extension
+    # A replay's mic spans that its source meeting dropped as muted; fed as silence.
+    silenced: list[list[float]] = field(default_factory=list)
     error: str | None = None
     stopping: bool = False
     stopped_at: float = 0.0  # monotonic time of the stop, for stage timing
@@ -313,11 +315,14 @@ class Daemon:
             raise CommandError("still finalizing the previous meeting" if self._active.stopping else "already recording")
         replay = _opt_str(req.get("replay"))
         realtime = req.get("realtime") is not False
+        silenced = _saved_muted_spans(Path(replay)) if replay is not None else []
 
         md = backends.store.create_meeting(_opt_str(req.get("title")), time.time(), self.cfg.me_name)
         meta = md.meta()
         meta.stt_model = Path(self.cfg.stt.model).name
         meta.llm_model = Path(self.cfg.llm.model).stem
+        # The replay's audio still holds them, so a refine or replay of this copy skips them too.
+        meta.muted_spans = [list(s) for s in silenced]
         md.save_meta(meta)
 
         def on_audio(track: Track, samples: np.ndarray, _offset: int) -> None:
@@ -334,13 +339,11 @@ class Daemon:
             windows=asyncio.Queue(),
             stop_event=asyncio.Event(),
             replay=replay is not None,
-        )
-        if replay is not None:
             # The live browser says nothing about replayed audio; the saved meeting's own
-            # muted spans gate its mic track instead.
-            for a, b in _saved_muted_spans(Path(replay)):
-                active.meet.add_span(a, b)
-        else:
+            # muted spans are fed as silence instead.
+            silenced=silenced,
+        )
+        if replay is None:
             now = time.monotonic()
             for event, arrived in self._meet_seen.values():
                 if now - arrived <= STALE_S:
@@ -524,15 +527,20 @@ class Daemon:
         loop = self._loop
         if loop is None:
             return
+        # Stamped here: a stalled event loop must not make a Meet tab look stale for audio
+        # that was captured while it was still reporting.
         with contextlib.suppress(RuntimeError):  # loop already closed during shutdown
-            loop.call_soon_threadsafe(self._feed, active, track, samples)
+            loop.call_soon_threadsafe(self._feed, active, track, samples, time.monotonic())
 
-    def _feed(self, active: _Active, track: Track, samples: np.ndarray) -> None:
+    def _feed(self, active: _Active, track: Track, samples: np.ndarray, captured: float) -> None:
         if active.worker is not None and active.worker.done():
             return  # the meeting is drained; nothing reads these windows any more
         # A Meet tab that went quiet stops gating, even when the mic clock stood still.
-        active.meet.expire(active.fed["me"], time.monotonic())
+        active.meet.expire(active.fed["me"], captured)
+        t0 = active.fed[track]
         active.fed[track] += len(samples) / self.cfg.audio.sample_rate
+        if track == "me" and active.silenced:
+            samples = _silence(samples, t0, active.silenced, self.cfg.audio.sample_rate)
         segmenter = active.segmenters[track]
         for chunk in segmenter.feed(samples):
             self._handle_chunk(active, chunk)
@@ -548,7 +556,10 @@ class Daemon:
             log.info("dropped mic speech %.1f-%.1fs: muted in Meet", chunk.t0, chunk.t1)
             # Saved, so a later re-decode of the mic audio (refine, replay) skips it too.
             active.meta.muted_spans.append([round(chunk.t0, 3), round(chunk.t1, 3)])
-            active.md.save_meta(active.meta)
+            try:
+                active.md.save_meta(active.meta)  # finishing saves it again
+            except Exception:
+                log.exception("saving muted span failed")  # never stop the drain over it
             return
         self._queue(active, active.windowers[chunk.track].add(chunk))
 
@@ -742,9 +753,13 @@ class Daemon:
         fix = backends.relabel if decoded is not None else backends.refine
         if fix is None and backends.translate is None:
             return
-        meta, segments = await asyncio.to_thread(lambda: (md.meta(), md.live_segments()))
+        meta, segments, current = await asyncio.to_thread(lambda: (md.meta(), md.live_segments(), md.segments()))
         if not segments:
             return
+        if decoded is None:
+            from meetscribe.refine import borrow_speaker_ids
+
+            segments = borrow_speaker_ids(segments, current)
         speakers = dict(meta.speakers)
         if decoded is not None and backends.relabel is not None:
             with self._busy_as("relabeling speakers"), timed("relabel", windows=len(decoded)) as f:
@@ -991,11 +1006,25 @@ async def _client_gone(conn: Connection) -> None:
 
 
 def _saved_muted_spans(audio_dir: Path) -> list[list[float]]:
-    """The muted mic spans of the saved meeting whose audio dir a replay plays; [] if unknown."""
+    """The muted mic spans of the saved meeting whose audio dir a replay plays; [] if unknown.
+    Reads only that key, so the rest of an old or odd meta.json cannot break a replay."""
     try:
-        return MeetingMeta.from_dict(json.loads((audio_dir.parent / "meta.json").read_text(encoding="utf-8"))).muted_spans
+        raw = json.loads((audio_dir.parent / "meta.json").read_text(encoding="utf-8"))["muted_spans"]
+        return [[float(a), float(b)] for a, b in raw if float(b) > float(a)]
     except (OSError, ValueError, KeyError, TypeError):
         return []
+
+
+def _silence(samples: np.ndarray, t0: float, spans: list[list[float]], rate: int) -> np.ndarray:
+    """`samples` (starting at `t0` s) with every part inside `spans` zeroed; a copy if changed."""
+    t1 = t0 + len(samples) / rate
+    out = samples
+    for a, b in spans:
+        if a < t1 and b > t0:
+            if out is samples:
+                out = samples.copy()
+            out[max(0, round((a - t0) * rate)) : max(0, round((b - t0) * rate))] = 0.0
+    return out
 
 
 def _opt_str(value: Any) -> str | None:
@@ -1057,7 +1086,7 @@ class _LlmSummarizer:
 
         try:
             notes = self._summarize.cloud_notes(self._cloud.chat_json, kind, segments, speakers, marks, title, think)
-        except groq.GroqUnavailable as e:
+        except (groq.GroqUnavailable, self._summarize.UnusableReply) as e:
             log.warning("cloud notes unavailable, using the local model: %s", e)
             return None
         return dataclasses.replace(notes, model=f"groq:{self._cloud.model}")

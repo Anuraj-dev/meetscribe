@@ -96,13 +96,7 @@ class MuteTimeline:
         self.stale_s = stale_s
         self._closed: list[tuple[float, float]] = []
         self._open: float | None = None  # start of the muted span still being reported
-        self._last_t = 0.0  # mic time of the latest report from any tab
         self._tabs: dict[str, _Tab] = {}
-
-    def add_span(self, t0: float, t1: float) -> None:
-        """A span known to be muted in advance, e.g. from the saved meeting a replay plays."""
-        if t1 > t0:
-            self._closed.append((t0, t1))
 
     def report(self, t: float, event: MeetEvent, now: float) -> bool:
         """Apply one event. Returns True when the visible state (`current`) changed.
@@ -116,8 +110,7 @@ class MuteTimeline:
             self._tabs[key] = _Tab(event, t, now)
         elif self._tabs.pop(key, None) is None:
             return False  # a tab that was never tracked left a call
-        self._last_t = max(self._last_t, t)
-        self._update(t)
+        self._update(t, t)
         return self.current(now) != before
 
     def expire(self, t: float, now: float) -> None:
@@ -125,29 +118,32 @@ class MuteTimeline:
         stale = [
             k for k, tab in self._tabs.items() if t - tab.t > self.stale_s or now - tab.arrived > self.stale_s
         ]
-        for k in stale:
-            del self._tabs[k]
         if stale:
-            self._update(t)
+            # A mute that ends by expiry ends at the muted tabs' own deadline, or now if the
+            # mic clock stalled short of it.
+            end = min(t, self._deadline())
+            for k in stale:
+                del self._tabs[k]
+            self._update(t, end)
 
-    def _update(self, t: float) -> None:
+    def _deadline(self) -> float:
+        """Where the open muted span ends if no tab reports again."""
+        return max(tab.t for tab in self._tabs.values()) + self.stale_s
+
+    def _update(self, t: float, end: float) -> None:
+        """Open a span at `t` when every tab is now muted; close one at `end` when not."""
         muted = bool(self._tabs) and all(tab.event.muted is True for tab in self._tabs.values())
         if muted and self._open is None:
             self._open = t
         elif not muted and self._open is not None:
-            self._close(t)
-
-    def _close(self, t: float) -> None:
-        assert self._open is not None
-        end = min(t, self._last_t + self.stale_s)
-        if end > self._open:
-            self._closed.append((self._open, end))
-        self._open = None
+            if end > self._open:
+                self._closed.append((self._open, end))
+            self._open = None
 
     def spans(self) -> list[tuple[float, float]]:
-        if self._open is None:
+        if self._open is None:  # an open span always has tabs, all muted
             return list(self._closed)
-        return [*self._closed, (self._open, self._last_t + self.stale_s)]
+        return [*self._closed, (self._open, self._deadline())]
 
     def muted_share(self, t0: float, t1: float) -> float:
         """The fraction of [t0, t1] inside a muted span; 0.0 for an empty interval."""

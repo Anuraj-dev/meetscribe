@@ -22,7 +22,8 @@ import logging
 import subprocess
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from bisect import bisect_left
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -161,7 +162,9 @@ def _speaker_ids(
         for s, d in v.items():
             if s not in home or d > votes[home[s]][s]:
                 home[s] = lab
-    next_n = 1 + max((int(s[1:]) for s in live if s[1:].isdigit()), default=0)
+    # Past every id in the table and the transcript, so a fresh id never repeats a merged one.
+    known = [*live, *(seg.speaker_id for seg in remote)]
+    next_n = 1 + max((int(s[1:]) for s in known if s[1:].isdigit()), default=0)
     ids: dict[int, str] = {}
     used: set[str] = set()
     # Heaviest voice first, so it gets first pick of the live ids.
@@ -189,6 +192,27 @@ def _speaker_ids(
             unnamed += 1
             speakers[sid] = Speaker(sid, f"Speaker {unnamed}", "others", named=False)
     return ids, speakers
+
+
+def borrow_speaker_ids(live: list[Segment], current: list[Segment]) -> list[Segment]:
+    """The live segments, each remote one with the id of the current transcript's remote
+    segment that overlaps it most. A refine starts from the live transcript, but the ids and
+    names to keep are the ones given since the stop, which the live transcript never had."""
+    cur = sorted((s for s in current if s.track == "others"), key=lambda s: s.t0)
+    starts = [s.t0 for s in cur]
+    longest = max((s.t1 - s.t0 for s in cur), default=0.0)
+    out = []
+    for seg in live:
+        if seg.track == "others" and cur:
+            best, overlap = None, 0.0
+            for c in cur[bisect_left(starts, seg.t0 - longest) : bisect_left(starts, seg.t1)]:
+                o = min(seg.t1, c.t1) - max(seg.t0, c.t0)
+                if o > overlap:
+                    best, overlap = c, o
+            if best is not None:
+                seg = replace(seg, speaker_id=best.speaker_id)
+        out.append(seg)
+    return out
 
 
 def refine(
