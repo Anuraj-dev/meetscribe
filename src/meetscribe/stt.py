@@ -127,37 +127,50 @@ class Transcriber:
             word_timestamps=True,
         )
         segs = list(segments)
-        words = [
-            (float(w.start), float(w.end), w.word.strip())
-            for s in segs
-            # A segment without word timings still counts, as one span.
-            for w in (s.words or [_SegmentWord(s.start, s.end, s.text)])
-            if w.word.strip()
-        ]
-        text = " ".join(w for _, _, w in words)
+        # Each faster-whisper segment is filtered alone, so one loop or hallucination drops
+        # only its own words, not the whole window.
+        words = [w for s in segs if self._keep(s, samples) for w in _words_of(s)]
         if segs:
-            # Aggregate conservatively: the worst no-speech and loop signals across segments.
             no_speech = max(s.no_speech_prob for s in segs)
             avg_logprob = sum(s.avg_logprob for s in segs) / len(segs)
-            compression = max(s.compression_ratio for s in segs)
         else:
-            no_speech, avg_logprob, compression = 1.0, float("-inf"), 0.0
-        rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64)))) if samples.size else 0.0
-        kept = "" if cfg.initial_prompt and echoes_prompt(text, cfg.initial_prompt) else filter_text(
-            text,
-            rms=rms,
-            duration_s=len(samples) / SAMPLE_RATE,
-            no_speech_prob=no_speech,
-            avg_logprob=avg_logprob,
-            compression_ratio=compression,
-        )
+            no_speech, avg_logprob = 1.0, float("-inf")
         return SttResult(
-            text=kept,
+            text=" ".join(w for _, _, w in words),
             lang=info.language,
             avg_logprob=avg_logprob,
             no_speech_prob=no_speech,
-            words=words if kept else [],
+            words=words,
         )
+
+    def _keep(self, seg, samples: np.ndarray) -> bool:
+        """Whether one decoded segment is speech. The blocklist's RMS and length come from the
+        segment's own span, not the whole (partly zero-padded) window."""
+        text = " ".join(w for _, _, w in _words_of(seg))
+        prompt = self._cfg.initial_prompt
+        if prompt and echoes_prompt(text, prompt):
+            return False
+        span = samples[max(round(seg.start * SAMPLE_RATE), 0) : round(seg.end * SAMPLE_RATE)]
+        rms = float(np.sqrt(np.mean(np.square(span, dtype=np.float64)))) if span.size else 0.0
+        return bool(
+            filter_text(
+                text,
+                rms=rms,
+                duration_s=seg.end - seg.start,
+                no_speech_prob=seg.no_speech_prob,
+                avg_logprob=seg.avg_logprob,
+                compression_ratio=seg.compression_ratio,
+            )
+        )
+
+
+def _words_of(seg) -> list[tuple[float, float, str]]:
+    """(t0, t1, text) per word. A segment without word timings counts as one span."""
+    return [
+        (float(w.start), float(w.end), w.word.strip())
+        for w in (seg.words or [_SegmentWord(seg.start, seg.end, seg.text)])
+        if w.word.strip()
+    ]
 
 
 @dataclass

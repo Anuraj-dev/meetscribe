@@ -119,3 +119,44 @@ def test_echoes_prompt_flags_a_run_copied_from_the_prompt():
     assert not echoes_prompt("Enter press karo.", prompt)
     assert not echoes_prompt("command terminal mein paste karo, enter karo", prompt)
     assert not echoes_prompt("", prompt)
+
+
+def _seg(t0: float, t1: float, text: str, **over):
+    from types import SimpleNamespace
+
+    words = text.split()
+    step = (t1 - t0) / len(words)
+    fields = dict(no_speech_prob=0.01, avg_logprob=-0.2, compression_ratio=1.2)
+    fields.update(over)
+    return SimpleNamespace(
+        start=t0,
+        end=t1,
+        text=text,
+        words=[SimpleNamespace(start=t0 + i * step, end=t0 + (i + 1) * step, word=f" {w}") for i, w in enumerate(words)],
+        **fields,
+    )
+
+
+def test_one_bad_segment_in_a_window_keeps_the_good_segments():
+    from types import SimpleNamespace
+
+    from meetscribe.config import SttConfig
+    from meetscribe.stt import Transcriber
+
+    segs = [
+        _seg(0.0, 4.0, "haan deploy ho gaya"),
+        _seg(4.0, 12.0, "no no no no no no no no", compression_ratio=3.4),  # a loop
+        _seg(12.0, 13.0, "Thank you."),  # a stock hallucination over the padded silence
+        _seg(14.0, 18.0, "ab logs check karo"),
+    ]
+    model = SimpleNamespace(transcribe=lambda *a, **k: (iter(segs), SimpleNamespace(language="en")))
+    tr = Transcriber.__new__(Transcriber)  # no GPU: the decoder is faked
+    tr._cfg, tr._model = SttConfig(), model
+    samples = np.full(18 * SR, 0.2, dtype=np.float32)
+    samples[12 * SR : 13 * SR] = 0.0  # the "Thank you." span is silent; the rest is loud
+
+    result = tr.transcribe(samples)
+
+    assert result.text == "haan deploy ho gaya ab logs check karo"
+    assert [w for _, _, w in result.words] == result.text.split()
+    assert result.words[0][0] == 0.0 and result.words[-1][1] == 18.0
