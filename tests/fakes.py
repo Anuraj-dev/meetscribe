@@ -252,6 +252,7 @@ class FakeMeetingDir:
         self._segments: list[Segment] = []
         self._live: list[Segment] | None = None  # set once replace_segments runs
         self._notes: dict[str, Notes] = {}
+        self.screen_events: list[dict] = []
 
     def meta(self) -> MeetingMeta:
         return copy.deepcopy(self._meta)
@@ -266,6 +267,9 @@ class FakeMeetingDir:
 
     def append_segment(self, seg: Segment) -> None:
         self._segments.append(copy.deepcopy(seg))
+
+    def append_screen_event(self, record: dict) -> None:
+        self.screen_events.append(copy.deepcopy(record))
 
     def segments(self) -> list[Segment]:
         return list(self._segments)

@@ -69,7 +69,7 @@ def test_help_lists_the_commands(tmp_path, capsys):
         cli.main(["--help"], cfg=make_cfg(tmp_path))
     assert exit_info.value.code == 0
     out = capsys.readouterr().out
-    for command in ("daemon", "start", "stop", "toggle", "mark", "status", "summarize", "list", "show", "rename", "doctor"):
+    for command in ("daemon", "start", "stop", "toggle", "mark", "status", "summarize", "list", "show", "rename", "native-host", "doctor"):
         assert command in out
 
 

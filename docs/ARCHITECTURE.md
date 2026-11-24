@@ -29,12 +29,14 @@ edits, is `config.py` (`Config`, `load_config`), `models.py` (`Segment`, `Speake
   meetings/<id>/            id = "YYYY-MM-DD_HHMM" or "YYYY-MM-DD_HHMM-<slug>", "-2"... if taken
     meta.json               MeetingMeta.to_dict(); written atomically (tmp + os.replace)
     transcript.jsonl        one Segment.to_dict() per line, appended in t0 order
+    screen_events.jsonl     Meet extension reports, one {"t", "received_at", "event"} per line
     audio/me.ogg            Opus, written by ffmpeg while recording
     audio/others.ogg
     notes.live.md / notes.md         latest live notes / final notes (markdown)
     notes.live.json / notes.json     Notes.to_dict()
   voices.json               {"version":1,"voices":{name:{"embedding":[...192 floats],"count":int,"updated_at":float}}}
   daemon.log
+  native-host               launcher Chrome runs for the Meet extension (`meetscribe native-host install`)
 $XDG_RUNTIME_DIR/meetscribe/
   daemon.sock  state.json
 ```
@@ -202,6 +204,7 @@ class MeetingDir:
     def save_meta(self, meta: MeetingMeta) -> None   # atomic
     def audio_dir(self) -> Path                      # creates path/audio
     def append_segment(self, seg: Segment) -> None   # append + flush
+    def append_screen_event(self, record: dict) -> None  # screen_events.jsonl, append + flush
     def segments(self) -> list[Segment]              # tolerate a torn last line
     def write_notes(self, notes: Notes) -> Path      # by notes.kind; atomic; returns .md path
     def read_notes(self, kind: NotesKind) -> Notes | None
@@ -222,6 +225,7 @@ Reply: `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
 | `mark` | `note?` | `{"t"}` |
 | `summarize` | `meeting_id?` (default current/latest), `kind?` (`live`/`final`, default `final` unless recording) | `{"queued": true}` |
 | `rename_speaker` | `meeting_id?`, `speaker_id`, `name`, `remember?` | `{"speaker"}` |
+| `screen_event` | `event` (a Meet extension event, below) | `{"accepted"}`; false when not recording; error for a malformed event |
 | `subscribe` | | then a stream of `{"event": "state"\|"segment"\|"notes"\|"meeting_done", "data": {...}}` until close |
 | `shutdown` | | `{}` then the daemon exits after stopping any recording |
 
@@ -241,6 +245,7 @@ Event data: `state` → the state object; `segment` →
               "speakers": [{"id": "me", "name": "Raja", "track": "me"}]} ,
   "levels": {"me": 0.0, "others": 0.0},
   "last_lines": [{"t": 0.0, "speaker": "Raja", "text": "..."}],
+  "meet": {"in_call": true, "muted": false, "code": "abc-defg-hij"},
   "notes": {"meeting_id": "...", "kind": "live", "tldr": "...", "updated_at": 0.0},
   "last_meeting": {"id": "...", "title": "...", "notes_path": "/abs/notes.md"},
   "busy": "loading models | transcribing | writing notes | null",
@@ -248,16 +253,73 @@ Event data: `state` → the state object; `segment` →
 }
 ```
 `meeting` is null when idle. `last_lines` holds at most 4 entries. `notes` covers the
-current meeting if one is recording, otherwise the last one.
+current meeting if one is recording, otherwise the last one. `meet` is the latest Meet
+extension report while recording, or null when idle, when no call is reported, or when the
+last report is more than 6 s old. `muted` is null when the page could not read the mic button.
 
 CLI: `meetscribe` (opens the TUI) · `meetscribe daemon [--foreground]` ·
 `start [--title T] [--replay DIR] [--fast]` · `stop` · `toggle` · `mark [NOTE]` ·
 `status [--json]` · `summarize [ID] [--live]` · `list` · `show ID [--transcript]` ·
-`rename ID SPEAKER_ID NAME [--remember]` · `doctor`.
+`rename ID SPEAKER_ID NAME [--remember]` · `native-host [install]` · `doctor`.
 
 `doctor` checks the GPU, model files, ffmpeg, both pulse sources, and the llama-server
 binary, and prints PASS/FAIL lines. The client autostarts the daemon with
 `setsid meetscribe daemon` (stdout/stderr to daemon.log) and waits up to 20 s for the socket.
+
+### Meet extension: extension/, nativehost.py, meet.py
+
+The OS mic stays live when you mute in Google Meet, so without help muted speech would be
+transcribed. A Chrome extension reports Meet's own mic state, and the daemon drops mic
+speech that falls inside a muted span.
+
+```
+meet.google.com tab ─► content.js ─sendMessage─► service-worker.js ─connectNative─►
+  meetscribe native-host (stdio, Chrome starts it) ─► daemon.sock {"cmd": "screen_event"}
+```
+
+- `extension/content.js` reads the page through `extension/meet-dom.js`, the only file with
+  Meet DOM selectors. It sends an event on every change and a heartbeat every 2 s while in a
+  call. A tab that never joins a call sends nothing.
+- `extension/service-worker.js` holds no state. Its native port is a cache that is rebuilt on
+  the next event after the worker is suspended or the host disconnects.
+- `meetscribe native-host` reads Chrome's framing (4-byte little-endian length, then UTF-8
+  JSON, at most 1 MiB), sends each message to the daemon as `screen_event`, and answers with
+  `{"ok": true, "accepted": bool}` or `{"ok": false, "error": "..."}`. It never starts the
+  daemon; when the daemon is down it drops the event, logs to stderr and keeps reading. It
+  exits on stdin EOF.
+- `meetscribe native-host install` writes `native-host` (a launcher that execs the installing
+  Python) into the data dir and `~/.config/google-chrome/NativeMessagingHosts/com.meetscribe.host.json`
+  with `allowed_origins: ["chrome-extension://hjehfenajpcilameockomcmijnkegkpj/"]`. The ID is
+  fixed by the public `key` in `extension/manifest.json`.
+
+Event (extension → host → daemon `event` arg). Unknown fields are allowed and kept on disk,
+so a later version can add active speakers without changing the transport.
+
+```json
+{"v": 1, "type": "meet_state", "reason": "heartbeat", "ts": 1762963200000,
+ "session": "5f0c…", "code": "abc-defg-hij", "in_call": true, "muted": true}
+```
+
+`reason` is `change` or `heartbeat`; heartbeats carry the full state. `session` is a random
+UUID per page load. `code` and `muted` are null when `in_call` is false; `muted` is also null
+when the page could not read the mic button.
+
+The daemon (`meet.MuteTimeline`) places each event at its arrival time, measured in seconds of
+audio fed on the mic track, which is the clock speech chunks use. `ts` is the browser's
+`Date.now()` and is only stored. Every accepted event is appended to `screen_events.jsonl` as
+`{"t": <mic seconds>, "received_at": <epoch s>, "event": {...}}`. Events while not recording
+are answered `accepted: false` and not stored.
+
+Gating, in `_handle_chunk`: a `me` chunk with at least half of `[t0, t1]` inside a muted span
+is dropped before Whisper and never saved. A muted report covers the timeline until the next
+report, and at most 6 s past it, so if heartbeats stop the gate opens by itself. No report,
+`muted: null`, or `in_call: false` keeps speech as before. `in_call: false` from a different
+`session` than the tracked call is ignored. No pad is added after unmuting: the audio clock
+lags the wall clock by capture buffering, so the unmute already lands slightly early.
+
+Limits: the muted audio is still in `audio/me.ogg`; refine reruns Whisper only inside live
+segment windows, so dropped chunks normally stay out, but a very short muted chunk within 1 s
+of kept speech can be merged back into a refine window.
 
 ### tui/  (owner: TUI worker)
 A Textual app: `meetscribe.tui.app:MeetscribeApp(cfg)`. Live data comes over `subscribe`
