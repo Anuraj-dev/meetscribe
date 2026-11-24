@@ -189,6 +189,20 @@ def test_a_loop_split_into_repeated_segments_keeps_only_the_first():
     assert _transcribe(segs, np.full(3 * SR, 0.2, dtype=np.float32)).text == "theek hai theek hai theek hai"
 
 
+def test_loop_dedup_follows_each_generation_and_only_kept_phrases():
+    loud = np.full(4 * SR, 0.2, dtype=np.float32)
+    # A clean first generation does not shield a later looping one.
+    segs = [_seg(0.0, 1.0, "haan bolo"), _seg(1.0, 2.0, "theek hai", compression_ratio=3.4),
+            _seg(2.0, 3.0, "theek hai", compression_ratio=3.4)]
+    assert _transcribe(segs, loud).text == "haan bolo theek hai"
+    # A quiet "Thank you." that was filtered out does not suppress a loud one after it.
+    quiet = loud.copy()
+    quiet[: 2 * SR] = 0.0
+    segs = [_seg(0.0, 1.0, "Thank you.", compression_ratio=3.4), _seg(1.0, 1.5, "haan", compression_ratio=3.4),
+            _seg(2.5, 3.5, "Thank you.", compression_ratio=3.4)]
+    assert _transcribe(segs, quiet).text == "haan Thank you."
+
+
 def test_punctuation_alone_is_never_speech():
     assert filter_text("...", rms=0.2, duration_s=9.0, no_speech_prob=0.0, avg_logprob=-0.1, compression_ratio=1.0) == ""
 

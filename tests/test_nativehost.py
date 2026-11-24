@@ -81,6 +81,14 @@ def test_oversized_frame_is_skipped_and_the_stream_stays_in_sync():
         encode_message("y" * (nativehost.MAX_MESSAGE + 1))
 
 
+def test_an_event_ipc_cannot_encode_is_refused_not_fatal(monkeypatch):
+    def deep(*a, **k):
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(ipc, "request", deep)
+    assert nativehost.relay(Path("/nonexistent"), {"a": 1})["ok"] is False
+
+
 def test_serve_with_the_daemon_down_acks_errors_and_exits_on_eof(tmp_path):
     cfg = make_cfg(tmp_path)
     stdin = io.BytesIO(

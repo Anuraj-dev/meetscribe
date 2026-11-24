@@ -358,13 +358,12 @@ def cloud_notes(
     else:
         # Thinking is kept for the merge, as in the local map/reduce.
         part_replies = [
-            ask(CLOUD_SYSTEM, "\n\n".join([*head, f"Transcript, part {i} of {len(parts)}:\n{part}"]), False)
+            _usable(ask(CLOUD_SYSTEM, "\n\n".join([*head, f"Transcript, part {i} of {len(parts)}:\n{part}"]), False))
             for i, part in enumerate(parts, 1)
         ]
         reply = ask(CLOUD_MERGE_SYSTEM, json.dumps({"parts": part_replies}, ensure_ascii=False), think)
-    if not _s(reply.get("tldr")):
-        # Saving it would also move upto_id past speech that no note covers.
-        raise UnusableReply("cloud notes have no TL;DR")
+    # Saving an empty reply would also move upto_id past speech that no note covers.
+    _usable(reply)
     names = {sp.name for sp in speakers.values()} | {s.speaker_id for s in segments if s.speaker_id not in speakers}
     markdown = render_cloud_notes(reply, names)
     return Notes(
@@ -379,6 +378,13 @@ def cloud_notes(
 
 class UnusableReply(ValueError):
     """The cloud model answered, but with nothing to show; the local model takes over."""
+
+
+def _usable(reply: dict) -> dict:
+    tldr = _s(reply.get("tldr")).strip(" .").lower()
+    if tldr in ("", "none", "n/a", "na"):
+        raise UnusableReply("cloud notes have no TL;DR")
+    return reply
 
 
 def rename_in_notes(notes: Notes, old: str, new: str) -> Notes:

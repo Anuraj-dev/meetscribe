@@ -699,6 +699,14 @@ def test_a_replay_feeds_the_source_meetings_muted_spans_as_silence(tmp_path):
     run(body())
 
 
+def test_saved_muted_spans_skip_bad_entries_and_keep_good_ones(tmp_path):
+    from meetscribe.daemon import _saved_muted_spans
+
+    (tmp_path / "audio").mkdir()
+    (tmp_path / "meta.json").write_text('{"muted_spans": [[3, 5], null, [7, 1e309], [9, 8], ["x", 1]]}')
+    assert _saved_muted_spans(tmp_path / "audio") == [[3.0, 5.0]]
+
+
 def test_screen_events_outside_a_recording_are_ignored_and_bad_ones_refused(tmp_path):
     cfg = make_cfg(tmp_path)
     backends, world = make_backends(tmp_path / "meetings")

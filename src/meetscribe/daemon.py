@@ -14,6 +14,7 @@ import asyncio
 import dataclasses
 import contextlib
 import json
+import math
 import logging
 import os
 import signal
@@ -155,6 +156,7 @@ class _Active:
     meet: MuteTimeline = field(default_factory=MuteTimeline)  # Meet mic state from the extension
     # A replay's mic spans that its source meeting dropped as muted; fed as silence.
     silenced: list[list[float]] = field(default_factory=list)
+    captured: float | None = None  # capture-time monotonic stamp of the latest block fed
     error: str | None = None
     stopping: bool = False
     stopped_at: float = 0.0  # monotonic time of the stop, for stage timing
@@ -508,7 +510,9 @@ class Daemon:
             return {"accepted": False}
         t = active.fed["me"]
         active.md.append_screen_event({"t": round(t, 3), "received_at": time.time(), "event": req["event"]})
-        if active.meet.report(t, event, now):
+        # On the capture clock of the audio fed so far: after an event-loop stall, blocks
+        # captured before this report are still queued, and must not find the mute expired.
+        if active.meet.report(t, event, active.captured if active.captured is not None else now):
             if event.in_call:
                 log.info("meet %s: mic %s at %.1fs", event.code, {True: "muted", False: "on", None: "unknown"}[event.muted], t)
             else:
@@ -536,7 +540,8 @@ class Daemon:
         if active.worker is not None and active.worker.done():
             return  # the meeting is drained; nothing reads these windows any more
         # A Meet tab that went quiet stops gating, even when the mic clock stood still.
-        active.meet.expire(active.fed["me"], captured)
+        active.captured = max(active.captured or captured, captured)
+        active.meet.expire(active.fed["me"], active.captured)
         t0 = active.fed[track]
         active.fed[track] += len(samples) / self.cfg.audio.sample_rate
         if track == "me" and active.silenced:
@@ -1010,9 +1015,18 @@ def _saved_muted_spans(audio_dir: Path) -> list[list[float]]:
     Reads only that key, so the rest of an old or odd meta.json cannot break a replay."""
     try:
         raw = json.loads((audio_dir.parent / "meta.json").read_text(encoding="utf-8"))["muted_spans"]
-        return [[float(a), float(b)] for a, b in raw if float(b) > float(a)]
     except (OSError, ValueError, KeyError, TypeError):
         return []
+    spans = []
+    for span in raw if isinstance(raw, list) else []:
+        # One bad entry must not cost the good ones.
+        try:
+            a, b = (float(x) for x in span)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(a) and math.isfinite(b) and b > a:
+            spans.append([a, b])
+    return spans
 
 
 def _silence(samples: np.ndarray, t0: float, spans: list[list[float]], rate: int) -> np.ndarray:

@@ -104,9 +104,9 @@ def relay(socket_path: Path, event: Any) -> dict[str, Any]:
     except ipc.DaemonUnavailable:
         log.info("daemon not running; event dropped")
         return {"ok": False, "error": "daemon not running"}
-    except (ipc.IpcError, OSError) as e:
+    except (ipc.IpcError, OSError, ValueError, RecursionError) as e:  # the last two: unencodable
         log.warning("daemon refused the event: %s", e)
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": str(e) or type(e).__name__}
     return {"ok": True, "accepted": bool(reply.get("accepted"))}
 
 

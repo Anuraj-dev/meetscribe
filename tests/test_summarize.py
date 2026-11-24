@@ -493,6 +493,17 @@ def test_cloud_notes_without_a_tldr_are_refused_so_local_notes_take_over():
         cloud_notes(FakeJsonChat({}), "live", CLOUD_SEGS, SPEAKERS, [], "", think=False)
 
 
+def test_cloud_notes_refuse_an_empty_part_or_a_none_tldr(monkeypatch):
+    from meetscribe import summarize
+
+    with pytest.raises(summarize.UnusableReply):
+        summarize.cloud_notes(FakeJsonChat({"tldr": "None."}), "live", CLOUD_SEGS, SPEAKERS, [], "", think=False)
+    monkeypatch.setattr(summarize, "CLOUD_PART_CHARS", 60)
+    replies = iter([{"tldr": "part one"}, {}, {"tldr": "Whole meeting."}])
+    with pytest.raises(summarize.UnusableReply):
+        summarize.cloud_notes(lambda m, t: next(replies), "final", CLOUD_SEGS, SPEAKERS, [], "", think=True)
+
+
 def test_cloud_notes_empty_meeting_makes_no_call():
     from meetscribe.summarize import cloud_notes
 

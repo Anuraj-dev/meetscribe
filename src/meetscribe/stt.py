@@ -133,17 +133,16 @@ class Transcriber:
         segs = list(segments)
         # Each faster-whisper segment is filtered alone, so one loop or hallucination drops
         # only its own words, not the whole window. A loop can also come out as the same
-        # short phrase in many segments: when the decode's shared ratio says loop, a segment
-        # that repeats an earlier one of the same decode is dropped.
-        loop = bool(segs) and segs[0].compression_ratio > COMPRESSION_MAX
-        seen: set[str] = set()
+        # short phrase in many segments: when a segment's shared (per-generation) ratio says
+        # loop, it is dropped if it repeats a phrase already kept from this decode.
+        kept: set[str] = set()
         words = []
         for s in segs:
             key = _normalise(" ".join(w for _, _, w in _words_of(s)))
-            if loop and key in seen:
+            if s.compression_ratio > COMPRESSION_MAX and key in kept:
                 continue
-            seen.add(key)
             if self._keep(s, samples, alone=len(segs) == 1):
+                kept.add(key)
                 words.extend(_words_of(s))
         if segs:
             no_speech = max(s.no_speech_prob for s in segs)
