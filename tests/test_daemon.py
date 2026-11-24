@@ -376,6 +376,44 @@ def test_a_new_meeting_can_start_while_final_notes_are_written(tmp_path):
     run(body())
 
 
+def test_models_load_for_a_meeting_and_free_after_its_notes(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            # Idle: Whisper and the embedder are not held.
+            await call(cfg, "status")
+            assert world.models_loaded == 0
+            mid = (await call(cfg, "start"))["meeting_id"]
+            await until(lambda: world.models_loaded == 1)
+            world.recorders[0].emit("others", voice(1))
+            await wait_for_state(cfg, lambda s: s["meeting"] and s["meeting"]["segments"] == 1)
+            assert world.models_released == 0
+            await call(cfg, "stop")
+            await until(lambda: world.summarizer.final_calls == [1])
+            await until(lambda: world.models_released == 1)
+            # The refine command re-decodes, then frees them again.
+            await call(cfg, "refine", meeting_id=mid)
+            await until(lambda: len(world.summarizer.final_calls) == 2)
+            await until(lambda: world.models_released == 2)
+
+    run(body())
+
+
+def test_models_free_when_capture_fails_to_start(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings", fail_start=True)
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            with pytest.raises(ipc.IpcError, match="could not start capture"):
+                await call(cfg, "start")
+            await until(lambda: world.models_loaded == 1 and world.models_released == 1)
+
+    run(body())
+
+
 def test_interrupted_meetings_are_marked_failed_at_startup(tmp_path):
     cfg = make_cfg(tmp_path)
     backends, world = make_backends(tmp_path / "meetings")

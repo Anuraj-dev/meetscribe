@@ -13,17 +13,19 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import contextlib
+import gc
 import json
 import math
 import logging
 import os
 import signal
+import threading
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
 import numpy as np
 
@@ -122,6 +124,10 @@ class Backends:
     store: StoreLike
     close: Callable[[], None] = lambda: None
     release_llm: Callable[[], None] = lambda: None  # free the LLM's VRAM between meetings
+    # Whisper and the speaker embedder are held only while a meeting needs them: loaded as
+    # one starts (they also load on first use) and freed once its notes are written.
+    load_models: Callable[[], None] = lambda: None
+    release_models: Callable[[], None] = lambda: None
     # End-of-meeting passes; None skips them. `relabel` runs at stop: it re-clusters the
     # remote voices from the live embeddings and rebuilds segments from the live words (CPU
     # only). `refine` is the `refine` command: it re-transcribes the saved audio and
@@ -318,6 +324,7 @@ class Daemon:
         replay = _opt_str(req.get("replay"))
         realtime = req.get("realtime") is not False
         silenced = _saved_muted_spans(Path(replay)) if replay is not None else []
+        self._spawn(self._load_models())
 
         md = backends.store.create_meeting(_opt_str(req.get("title")), time.time(), self.cfg.me_name)
         meta = md.meta()
@@ -376,6 +383,7 @@ class Daemon:
             active.md.save_meta(active.meta)
             self._error = f"capture failed: {e}"
             self._publish()
+            self._spawn(self._release_if_idle())  # the start already began loading models
             raise
         self._error = None
         active.worker = self._spawn(self._transcribe_loop(active))
@@ -437,6 +445,7 @@ class Daemon:
             self._publish()
         finally:
             self._polishing.discard(md.id)
+            await self._release_if_idle()
 
     async def _cmd_rename_speaker(self, req: Msg, conn: Connection) -> Msg:
         await self._backends_ready()
@@ -706,6 +715,7 @@ class Daemon:
         except Exception as e:
             log.exception("finishing meeting %s failed", meta.id)
             self._error = f"finishing meeting failed: {e}"
+            self._spawn(self._release_if_idle())
             return
         finally:
             if self._active is active:
@@ -740,7 +750,7 @@ class Daemon:
         self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
         if active.error and self._active is None:
             self._error = active.error
-        await self._release_llm_if_idle()
+        await self._release_if_idle()
         self._publish()
 
     async def _polish(
@@ -801,8 +811,22 @@ class Daemon:
         await asyncio.to_thread(store)
         self._publish()
 
-    async def _release_llm_if_idle(self) -> None:
-        """Stop the LLM after a meeting's notes, unless another meeting already needs it."""
+    async def _load_models(self) -> None:
+        """Load Whisper and the embedder as a meeting starts, so its first window is not slow.
+        On failure the first window loads them again and reports the error."""
+        backends = self._backends
+        if backends is None:
+            return
+        async with self._stt_lock:
+            with self._busy_as("loading models"):
+                try:
+                    await asyncio.to_thread(backends.load_models)
+                except Exception:
+                    log.exception("loading models failed")
+
+    async def _release_if_idle(self) -> None:
+        """Free the LLM, Whisper and the embedder after a meeting's notes, unless another
+        meeting already needs them. A refine still queued loads them again on first use."""
         backends = self._backends
         if backends is None:
             return
@@ -810,6 +834,10 @@ class Daemon:
             if self._active is None:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(backends.release_llm)
+        async with self._stt_lock:
+            if self._active is None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(backends.release_models)
 
     async def _summarize_job(self, md: MeetingDirLike, active: _Active | None, kind: NotesKind) -> None:
         try:
@@ -1155,17 +1183,77 @@ class _LlmSummarizer:
         self._server.stop()
 
 
+_T = TypeVar("_T")
+
+
+class _OnDemand(Generic[_T]):
+    """One model, built on first use and dropped on release. Thread-safe."""
+
+    def __init__(self, build: Callable[[], _T]) -> None:
+        self._build = build
+        self._model: _T | None = None
+        self._lock = threading.Lock()
+
+    def get(self) -> _T:
+        with self._lock:
+            if self._model is None:
+                self._model = self._build()
+            return self._model
+
+    def release(self) -> None:
+        with self._lock:
+            if self._model is None:
+                return
+            self._model = None
+        # CTranslate2 frees the GPU memory when the last reference goes; collect any cycle.
+        gc.collect()
+
+
+class _LazyTranscriber:
+    def __init__(self, model: _OnDemand[Any]) -> None:
+        self._model = model
+
+    def transcribe(self, samples: np.ndarray, language: str | None = None) -> SttResult:
+        return self._model.get().transcribe(samples, language)
+
+    def language(self, samples: np.ndarray) -> str | None:
+        return self._model.get().language(samples)
+
+
+class _LazyEmbedder:
+    def __init__(self, model: _OnDemand[Any]) -> None:
+        self._model = model
+
+    def embed(self, samples: np.ndarray) -> np.ndarray | None:
+        return self._model.get().embed(samples)
+
+
 def load_backends(cfg: Config) -> Backends:
-    """Build the real pipeline. Runs in a worker thread at daemon start (Whisper and the embedder load here)."""
+    """Build the real pipeline. Runs in a worker thread at daemon start. Whisper and the
+    embedder are built on demand (see `_OnDemand`), so an idle daemon holds no STT model."""
     from meetscribe import capture, segmenter, speakers
     from meetscribe import stt
     from meetscribe import store as store_mod
 
-    transcriber = stt.Transcriber(cfg.stt)
-    transcriber.warmup()
+    def new_transcriber() -> stt.Transcriber:
+        t = stt.Transcriber(cfg.stt)
+        t.warmup()
+        return t
+
+    whisper = _OnDemand(new_transcriber)
+    voice_model = _OnDemand(lambda: speakers.Embedder(cfg.speakers))
+    transcriber = _LazyTranscriber(whisper)
+    embedder = _LazyEmbedder(voice_model)
     voicebook = speakers.VoiceBook(cfg.voicebook_path)
     summarizer = _LlmSummarizer(cfg)
-    embedder = speakers.Embedder(cfg.speakers)
+
+    def load_models() -> None:
+        whisper.get()
+        voice_model.get()
+
+    def release_models() -> None:
+        whisper.release()
+        voice_model.release()
 
     def refine_meeting(
         audio_dir: Path, segments: list[Segment], live: dict[str, Speaker], muted: list[list[float]]
@@ -1205,6 +1293,8 @@ def load_backends(cfg: Config) -> Backends:
         store=store_mod.Store(cfg),
         close=summarizer.close,
         release_llm=summarizer.close,
+        load_models=load_models,
+        release_models=release_models,
         relabel=relabel_meeting,
         refine=refine_meeting,
         translate=summarizer.translate,

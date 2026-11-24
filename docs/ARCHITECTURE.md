@@ -19,8 +19,10 @@ edits, is `config.py` (`Config`, `load_config`), `models.py` (`Segment`, `Speake
 
 - The daemon owns recording, so the bar plugin can start or stop a meeting with no TUI open.
 - `meetscribe <any command>` autostarts the daemon if the socket is missing.
-- Whisper and the speaker embedder load once at daemon start, which takes about 4 s.
-  llama-server starts on first use and stays up until the daemon exits.
+- Whisper and the speaker embedder load when a meeting starts (about 8 s, in the background;
+  windows queue meanwhile) and are freed once its final notes are written, as is
+  llama-server, which starts on first use. An idle daemon holds no model; after the first
+  meeting it keeps only the CUDA context (about 90 MiB).
 
 ## Files on disk
 
