@@ -127,6 +127,9 @@ class Notes:
     generated_at: float  # unix epoch seconds
     model: str = ""
     upto_t: float = 0.0  # transcript time covered by these notes
+    # The last segment id live notes have seen. Live segments commit out of time order (a
+    # remote window can close after a later "me" line), so the live cursor is the id, not t.
+    upto_id: int = 0
 
     @property
     def tldr(self) -> str:
@@ -158,6 +161,7 @@ class Notes:
             generated_at=d["generated_at"],
             model=d.get("model", ""),
             upto_t=d.get("upto_t", 0.0),
+            upto_id=d.get("upto_id", 0),
         )
 
 

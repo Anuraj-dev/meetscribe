@@ -230,9 +230,23 @@ def test_live_incremental_sends_previous_notes_and_only_new_segments():
     assert "same headings" in user
 
 
+def test_live_cursor_is_the_segment_id_so_a_late_window_is_not_skipped():
+    # The remote window over 3-8 s closed after the "me" line at 10-12 s was committed.
+    first = [seg(1, 0.0, 2.0, "me", "Designs are ready."), seg(2, 10.0, 12.0, "me", "Any blockers?")]
+    prev = live_notes(FakeChat(), first, SPEAKERS, previous=None)
+    assert prev.upto_id == 2 and prev.upto_t == 12.0
+
+    late = first + [seg(3, 3.0, 8.0, "s1", "Ship it on Friday.")]
+    chat = FakeChat()
+    notes = live_notes(chat, late, SPEAKERS, previous=prev)
+    new_part = chat.calls[0][0][-1]["content"].split("New transcript since then:\n", 1)[1]
+    assert new_part.split("\n\n")[0] == "[00:00:03] Priya: Ship it on Friday."
+    assert notes.upto_id == 3 and notes.upto_t == 12.0
+
+
 def test_live_with_nothing_new_makes_no_call():
-    segs = [seg(0, 2.0, 5.0, "me", "x")]
-    prev = Notes(kind="live", markdown=EXAMPLE_NOTES, generated_at=0.0, upto_t=5.0)
+    segs = [seg(1, 2.0, 5.0, "me", "x")]
+    prev = Notes(kind="live", markdown=EXAMPLE_NOTES, generated_at=0.0, upto_t=5.0, upto_id=1)
     chat = FakeChat()
     assert live_notes(chat, segs, SPEAKERS, previous=prev) is prev
     assert chat.calls == []

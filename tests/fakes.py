@@ -223,7 +223,8 @@ class FakeSummarizer:
             markdown=f"## Live\n- {len(segments)} segments",
             generated_at=time.time(),
             model="fake",
-            upto_t=segments[-1].t1 if segments else 0.0,
+            upto_t=max((s.t1 for s in segments), default=0.0),
+            upto_id=max((s.id for s in segments), default=0),
         )
 
     def final(self, segments: list[Segment], speakers: dict[str, Speaker], marks: list[Mark], title: str) -> Notes:
