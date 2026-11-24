@@ -337,6 +337,8 @@ class World:
     embedder: FakeEmbedder
     recorders: list[FakeRecorder]
     remembered: dict[int, str]
+    models_loaded: int = 0
+    models_released: int = 0
 
 
 def make_backends(
@@ -373,5 +375,7 @@ def make_backends(
         summarizer=world.summarizer,
         store=world.store,
         release_llm=world.summarizer.release,
+        load_models=lambda: setattr(world, "models_loaded", world.models_loaded + 1),
+        release_models=lambda: setattr(world, "models_released", world.models_released + 1),
     )
     return backends, world
