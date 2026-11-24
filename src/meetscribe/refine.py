@@ -149,18 +149,25 @@ def _speaker_ids(
     voicebook: _VoiceBook | None,
     cfg: SpeakersConfig,
 ) -> tuple[dict[int, str], dict[str, Speaker]]:
-    """Speaker id per voice label, plus the speaker table. A voice keeps the live id it
-    overlaps most, preferring a named one, so names given during the meeting survive."""
+    """Speaker id per voice label, plus the speaker table. Each live id belongs to the voice
+    that holds most of its time; a voice keeps one of its own ids, a named one first, so names
+    given during the meeting survive. A stray second of a named id inside another voice never
+    carries the name there."""
     votes: defaultdict[int, defaultdict[str, float]] = defaultdict(lambda: defaultdict(float))
     for seg, lab in zip(remote, labels, strict=True):
         votes[lab][seg.speaker_id] += seg.t1 - seg.t0
+    home: dict[str, int] = {}
+    for lab, v in votes.items():
+        for s, d in v.items():
+            if s not in home or d > votes[home[s]][s]:
+                home[s] = lab
     next_n = 1 + max((int(s[1:]) for s in live if s[1:].isdigit()), default=0)
     ids: dict[int, str] = {}
     used: set[str] = set()
     # Heaviest voice first, so it gets first pick of the live ids.
     for lab in sorted(votes, key=lambda lb: -sum(votes[lb].values())):
         v = votes[lab]
-        ranked = sorted(v, key=lambda s: (not (s in live and live[s].named), -v[s]))
+        ranked = sorted((s for s in v if home[s] == lab), key=lambda s: (not (s in live and live[s].named), -v[s]))
         sid = next((s for s in ranked if s not in used and s != ME_SPEAKER_ID), None)
         if sid is None:
             sid, next_n = f"s{next_n}", next_n + 1

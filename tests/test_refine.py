@@ -243,3 +243,17 @@ def test_relabel_with_no_remote_speech_keeps_the_me_track():
     out, speakers = relabel([Decoded("me", "en", [(1, 2, "hi")], [Piece(1, 2, None)])], {}, SpeakersConfig())
     assert [(s.speaker_id, s.text) for s in out] == [("me", "hi")]
     assert set(speakers) == {"me"}
+
+
+def test_a_stray_second_of_a_named_id_does_not_carry_the_name_to_another_voice():
+    from meetscribe.config import SpeakersConfig
+    from meetscribe.refine import _speaker_ids
+
+    live = {"me": Speaker("me", "Me", "me", True), "s1": Speaker("s1", "Speaker 1", "others", False),
+            "s2": Speaker("s2", "Priya", "others", True)}
+    # Voice 0 (60 s) is unnamed, with one second mislabeled Priya live; voice 1 (20 s) is Priya.
+    remote = [Segment(1, 0.0, 59.0, "others", "s1", ""), Segment(2, 59.0, 60.0, "others", "s2", ""),
+              Segment(3, 60.0, 80.0, "others", "s2", "")]
+    ids, speakers = _speaker_ids(remote, [0, 0, 1], {}, live, None, SpeakersConfig())
+    assert ids == {0: "s1", 1: "s2"}
+    assert not speakers["s1"].named and speakers["s2"].name == "Priya"
