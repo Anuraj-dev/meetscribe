@@ -83,6 +83,24 @@ fp16, live windows vs refine windows, and the free spelling of Roman Hinglish (t
 transcripts can spell the same word differently). It says the two transcripts differ a lot,
 not which is better.
 
+### Separating model from windowing
+
+A second run of this branch with Prime fp16 (fast replay, same audio) splits the 40%:
+
+| Comparison | me | others |
+|---|---:|---:|
+| Base live (Prime, VAD chunks) vs base refined (Prime) | 4.2% | 8.6% |
+| This branch, Prime vs base refined (Prime) | 8.6% | 9.2% |
+| This branch, Apex vs this branch, Prime | 32.3% | 41.3% |
+| The same, without spelling-like substitutions | 26.1% | 35.9% |
+
+Windowing moves the transcript about as much as the old refine pass did. The large
+difference is the model: on this real meeting Apex and Prime disagree on a quarter to a
+third of words, and most of it is not spelling (a substitution counts as spelling-like at a
+character ratio of 0.6 or more, or the same consonant skeleton). The VOISU screen found the
+two within noise, so which one is right on Raja's meetings is unknown until real windows are
+hand-checked (PLAN.md step 2).
+
 ## Caveats
 
 - One run, no repeats, no variance.
