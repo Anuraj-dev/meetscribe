@@ -292,6 +292,19 @@ def cmd_rename(args: argparse.Namespace, cfg: Config) -> int:
     return 0
 
 
+def cmd_native_host(args: argparse.Namespace, cfg: Config) -> int:
+    from meetscribe import nativehost
+
+    if args.args[:1] == ["install"]:
+        manifest, launcher = nativehost.install(Path.home(), cfg.data_dir, sys.executable)
+        print(f"wrote {_show(manifest)}")
+        print(f"launcher {_show(launcher)}")
+        print(f"allowed extension: {nativehost.EXTENSION_ID}")
+        return 0
+    # Chrome passes the caller's origin (chrome-extension://<id>/) as the argument; it is not needed.
+    return nativehost.run(cfg)
+
+
 # ---- doctor ----------------------------------------------------------------------------------
 
 
@@ -430,6 +443,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("name")
     p.add_argument("--remember", action="store_true", help="remember this voice for later meetings")
     p.set_defaults(func=cmd_rename)
+
+    p = sub.add_parser("native-host", help="Chrome native messaging host for the Meet extension; `install` registers it")
+    p.add_argument("args", nargs="*", metavar="install", help="`install` writes Chrome's host manifest; Chrome passes its origin")
+    p.set_defaults(func=cmd_native_host)
 
     p = sub.add_parser("doctor", help="check GPU, models, audio and llama-server")
     p.set_defaults(func=cmd_doctor)
