@@ -30,6 +30,9 @@ HOST_NAME = "com.meetscribe.host"
 # hex digits mapped 0-f -> a-p). Changing the key changes the ID.
 EXTENSION_ID = "hjehfenajpcilameockomcmijnkegkpj"
 MAX_MESSAGE = 1 << 20  # Chrome caps host -> extension at 1 MiB; the IPC line limit is the same
+# A Meet event is a few hundred bytes. Far below MAX_MESSAGE, so wrapping one in an IPC
+# request can never push it past the daemon's line limit.
+MAX_EVENT = 64 << 10
 RELAY_TIMEOUT_S = 2.0
 _HEADER = struct.Struct("<I")
 
@@ -58,9 +61,10 @@ def _skip(stream: BinaryIO, n: int) -> None:
 
 
 def read_message(stream: BinaryIO, max_size: int = MAX_MESSAGE) -> Any | None:
-    """The next decoded message, or None at EOF.
+    """The next decoded message (always a JSON object), or None at EOF.
 
-    Raises MessageTooLarge (after skipping the body) or ValueError for a body that is not JSON.
+    Raises MessageTooLarge (after skipping the body) or ValueError for a body that is not a
+    JSON object, so a framed `null` cannot read as EOF.
     """
     header = _read_exact(stream, _HEADER.size)
     if header is None:
@@ -72,7 +76,10 @@ def read_message(stream: BinaryIO, max_size: int = MAX_MESSAGE) -> Any | None:
     body = _read_exact(stream, length)
     if body is None:
         return None
-    return json.loads(body.decode("utf-8"))
+    msg = json.loads(body.decode("utf-8"))
+    if not isinstance(msg, dict):
+        raise ValueError(f"expected a JSON object, got {type(msg).__name__}")
+    return msg
 
 
 def encode_message(msg: Any) -> bytes:
@@ -104,12 +111,12 @@ def serve(cfg: Config, stdin: BinaryIO, stdout: BinaryIO) -> int:
     """Relay messages until stdin closes."""
     while True:
         try:
-            msg = read_message(stdin)
+            msg = read_message(stdin, MAX_EVENT)
         except MessageTooLarge as e:
             log.warning("%s; skipped", e)
             continue
         except (ValueError, UnicodeDecodeError) as e:
-            log.warning("message is not JSON: %s; skipped", e)
+            log.warning("message is not a JSON object: %s; skipped", e)
             continue
         if msg is None:
             return 0

@@ -46,7 +46,7 @@ EVENT = {"v": 1, "type": "meet_state", "reason": "change", "ts": 1, "session": "
 
 
 def test_round_trip_and_partial_reads():
-    messages = [EVENT, {"text": "नमस्ते"}, []]
+    messages = [EVENT, {"text": "नमस्ते"}, {}]
     data = b"".join(encode_message(m) for m in messages)
     assert data[:4] == struct.pack("<I", len(json.dumps(EVENT, separators=(",", ":"))))
 
@@ -61,6 +61,12 @@ def test_eof_and_torn_frames_end_the_stream():
     assert read_message(io.BytesIO(frame(b'{"a":1}')[:-2])) is None  # torn body
 
 
+def test_a_body_that_is_not_an_object_is_an_error_not_eof():
+    for body in (b"null", b"[]", b"3"):
+        with pytest.raises(ValueError):
+            read_message(io.BytesIO(frame(body)))
+
+
 def test_oversized_frame_is_skipped_and_the_stream_stays_in_sync():
     stream = io.BytesIO(frame(b"x" * 100) + encode_message({"after": True}))
     with pytest.raises(MessageTooLarge):
@@ -72,7 +78,13 @@ def test_oversized_frame_is_skipped_and_the_stream_stays_in_sync():
 
 def test_serve_with_the_daemon_down_acks_errors_and_exits_on_eof(tmp_path):
     cfg = make_cfg(tmp_path)
-    stdin = io.BytesIO(encode_message(EVENT) + frame(b"not json") + frame(b"x" * (nativehost.MAX_MESSAGE + 1)) + encode_message(EVENT))
+    stdin = io.BytesIO(
+        encode_message(EVENT)
+        + frame(b"not json")
+        + frame(b"null")  # JSON, but not an event: skipped, and the stream goes on
+        + frame(b"x" * (nativehost.MAX_EVENT + 1))
+        + encode_message(EVENT)
+    )
     stdout = io.BytesIO()
 
     assert nativehost.serve(cfg, stdin, stdout) == 0
