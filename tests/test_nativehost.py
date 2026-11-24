@@ -67,6 +67,11 @@ def test_a_body_that_is_not_an_object_is_an_error_not_eof():
             read_message(io.BytesIO(frame(body)))
 
 
+def test_deeply_nested_json_is_an_error_not_a_crash():
+    with pytest.raises(ValueError):
+        read_message(io.BytesIO(frame(b"[" * 60000)))
+
+
 def test_oversized_frame_is_skipped_and_the_stream_stays_in_sync():
     stream = io.BytesIO(frame(b"x" * 100) + encode_message({"after": True}))
     with pytest.raises(MessageTooLarge):

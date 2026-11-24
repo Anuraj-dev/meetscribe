@@ -76,7 +76,10 @@ def read_message(stream: BinaryIO, max_size: int = MAX_MESSAGE) -> Any | None:
     body = _read_exact(stream, length)
     if body is None:
         return None
-    msg = json.loads(body.decode("utf-8"))
+    try:
+        msg = json.loads(body.decode("utf-8"))
+    except RecursionError as e:
+        raise ValueError("JSON nested too deeply") from e
     if not isinstance(msg, dict):
         raise ValueError(f"expected a JSON object, got {type(msg).__name__}")
     return msg
