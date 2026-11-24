@@ -42,6 +42,7 @@ log = logging.getLogger("meetscribe.daemon")
 Handler = Callable[[Msg, Connection], Awaitable[Msg | None]]
 
 SUBSCRIBER_BACKLOG = 1000  # events a subscriber may fall behind before it is disconnected
+FINISHING = "finishing meeting"  # busy label from the saved recording to its final notes
 
 
 class RecorderLike(Protocol):
@@ -602,6 +603,9 @@ class Daemon:
             md.save_meta(meta)
             self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": None}
             log_stage("stop.saved", time.monotonic() - t_stop)
+            # Busy until the final notes exist, so no state between here and there reads as
+            # "idle with nothing in flight" while the notes are still to come.
+            self._busy.append(FINISHING)
         except Exception as e:
             log.exception("finishing meeting %s failed", meta.id)
             self._error = f"finishing meeting failed: {e}"
@@ -612,24 +616,27 @@ class Daemon:
             self._publish()
 
         # The recording is saved and a new one may start; the rest follows in the background.
-        try:
-            await self._polish(md, t_stop, active.decoded)
-        except Exception as e:  # the live transcript is still there; notes come from it
-            log.exception("refining %s failed", meta.id)
-            self._error = f"refine failed: {e}"
         notes_path: str | None = None
         try:
-            _, path = await self._make_notes(md, None, "final")
-            notes_path = str(path)
-        except Exception as e:
-            log.exception("final notes failed for %s", meta.id)
-            self._error = f"final notes failed: {e}"
-            with contextlib.suppress(Exception):
-                fresh = md.meta()  # re-read: _polish may have saved new speakers
-                fresh.error = fresh.error or f"final notes failed: {e}"
-                md.save_meta(fresh)
-        log_stage("stop.to_final_notes", time.monotonic() - t_stop)
-        self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
+            try:
+                await self._polish(md, t_stop, active.decoded)
+            except Exception as e:  # the live transcript is still there; notes come from it
+                log.exception("refining %s failed", meta.id)
+                self._error = f"refine failed: {e}"
+            try:
+                _, path = await self._make_notes(md, None, "final")
+                notes_path = str(path)
+            except Exception as e:
+                log.exception("final notes failed for %s", meta.id)
+                self._error = f"final notes failed: {e}"
+                with contextlib.suppress(Exception):
+                    fresh = md.meta()  # re-read: _polish may have saved new speakers
+                    fresh.error = fresh.error or f"final notes failed: {e}"
+                    md.save_meta(fresh)
+            log_stage("stop.to_final_notes", time.monotonic() - t_stop)
+            self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
+        finally:
+            self._busy.remove(FINISHING)
         self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
         if active.error and self._active is None:
             self._error = active.error
