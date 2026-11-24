@@ -72,8 +72,9 @@ class Recorder:
     #          -map 0 -ac 1 -ar 16000 -c:a libopus -b:a 32k out_dir/<track>.ogg
     #          -map 0 -ac 1 -ar 16000 -f f32le pipe:1
     #   reader thread per track: read 100 ms chunks, call on_audio(track, chunk, offset)
-    # Replay: decode replay_dir/me.ogg and replay_dir/others.ogg (soundfile), copy them to out_dir,
-    #   and feed chunks; realtime=True paces at wall clock, False feeds as fast as possible.
+    # Replay: stream-decode replay_dir/me.ogg and replay_dir/others.ogg with ffmpeg (f32le 16 kHz
+    #   mono), copy them to out_dir, and feed chunks interleaved by offset; realtime=True paces at
+    #   wall clock, False feeds as fast as possible. A missing track replays as nothing.
     def start(self) -> None
     def stop(self) -> None             # graceful: "q" to ffmpeg, wait ≤5 s, then terminate; joins readers
     def wait_done(self, timeout: float | None = None) -> bool  # replay: True once all audio was fed
