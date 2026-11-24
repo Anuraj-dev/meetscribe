@@ -105,6 +105,16 @@ def test_torn_last_line_is_skipped_and_next_append_survives(store):
     assert [s.id for s in md.segments()] == [0, 2]
 
 
+def test_screen_events_append_to_their_own_jsonl(store):
+    md = store.create_meeting("t", _ts(2026, 11, 12, 10, 0), "Raja")
+    md.append_screen_event({"t": 0.0, "received_at": 1.5, "event": {"type": "meet_state", "muted": True}})
+    md.append_screen_event({"t": 2.0, "received_at": 3.5, "event": {"type": "meet_state", "muted": False}})
+
+    lines = (md.path / "screen_events.jsonl").read_text().splitlines()
+    assert [json.loads(line)["event"]["muted"] for line in lines] == [True, False]
+    assert md.segments() == []  # the transcript is a separate file
+
+
 def test_notes_round_trip_for_both_kinds_and_use_expected_files(store):
     md = store.create_meeting("t", _ts(2026, 11, 12, 10, 0), "Raja")
     live = Notes(kind="live", markdown="## TL;DR\nlive", generated_at=1.0, upto_t=60.0)

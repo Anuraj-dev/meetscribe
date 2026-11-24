@@ -29,6 +29,7 @@ import numpy as np
 from meetscribe import ipc
 from meetscribe.config import Config
 from meetscribe.ipc import CommandError, Connection, Msg
+from meetscribe.meet import MUTED_DROP_SHARE, MuteTimeline, parse_event
 from meetscribe.models import TRACKS, Mark, MeetingMeta, Notes, NotesKind, Segment, Speaker, Track
 
 if TYPE_CHECKING:
@@ -85,6 +86,7 @@ class MeetingDirLike(Protocol):
     def save_meta(self, meta: MeetingMeta) -> None: ...
     def audio_dir(self) -> Path: ...
     def append_segment(self, seg: Segment) -> None: ...
+    def append_screen_event(self, record: dict[str, Any]) -> None: ...
     def segments(self) -> list[Segment]: ...
     def live_segments(self) -> list[Segment]: ...
     def replace_segments(self, segments: list[Segment]) -> None: ...
@@ -137,6 +139,7 @@ class _Active:
     recent: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=4))
     fed: dict[Track, float] = field(default_factory=lambda: {t: 0.0 for t in TRACKS})  # audio seconds per track
     live_seen: int = 0
+    meet: MuteTimeline = field(default_factory=MuteTimeline)  # Meet mic state from the extension
     error: str | None = None
     stopping: bool = False
     finish: asyncio.Task | None = None
@@ -175,6 +178,7 @@ class Daemon:
             "summarize": self._cmd_summarize,
             "refine": self._cmd_refine,
             "rename_speaker": self._cmd_rename_speaker,
+            "screen_event": self._cmd_screen_event,
             "subscribe": self._cmd_subscribe,
             "shutdown": self._cmd_shutdown,
         }
@@ -438,6 +442,28 @@ class Daemon:
             if getter is not None:
                 getter.cancel()
 
+    async def _cmd_screen_event(self, req: Msg, conn: Connection) -> Msg:
+        """A browser-extension report (see meet.py), relayed by `meetscribe native-host`.
+
+        Placed on the timeline at arrival, in seconds of mic audio fed. Ignored when not recording.
+        """
+        try:
+            event = parse_event(req.get("event"))
+        except ValueError as e:
+            raise CommandError(f"bad screen event: {e}") from None
+        active = self._active
+        if active is None or active.stopping:
+            return {"accepted": False}
+        t = active.fed["me"]
+        active.md.append_screen_event({"t": round(t, 3), "received_at": time.time(), "event": req["event"]})
+        if active.meet.report(t, event, time.monotonic()):
+            if event.in_call:
+                log.info("meet %s: mic %s at %.1fs", event.code, {True: "muted", False: "on", None: "unknown"}[event.muted], t)
+            else:
+                log.info("meet: left the call at %.1fs", t)
+            self._publish()
+        return {"accepted": True}
+
     async def _cmd_shutdown(self, req: Msg, conn: Connection) -> Msg:
         self.request_shutdown()
         return {}
@@ -473,6 +499,10 @@ class Daemon:
 
     async def _handle_chunk(self, active: _Active, chunk: SpeechChunk) -> None:
         backends = self._require()
+        if chunk.track == "me" and active.meet.muted_share(chunk.t0, chunk.t1) >= MUTED_DROP_SHARE:
+            # Muted in Meet: the OS mic is still live, but this speech was not for the meeting.
+            log.info("dropped mic speech %.1f-%.1fs: muted in Meet", chunk.t0, chunk.t1)
+            return
         async with self._stt_lock:
             with self._busy_as("transcribing"):
                 result = await asyncio.to_thread(backends.transcriber.transcribe, chunk.samples)
@@ -798,11 +828,13 @@ class Daemon:
             }
             levels = active.recorder.levels
             last_lines = list(active.recent)
+            meet = active.meet.current(time.monotonic())
         else:
             status = "error" if self._error else "idle"
             meeting = None
             levels = {}
             last_lines = []
+            meet = None
         return {
             "version": 1,
             "daemon_pid": os.getpid(),
@@ -811,6 +843,7 @@ class Daemon:
             "meeting": meeting,
             "levels": {t: round(float(levels.get(t, 0.0)), 3) for t in TRACKS},
             "last_lines": last_lines,
+            "meet": meet,
             "notes": self._notes_state(active),
             "last_meeting": self._last_meeting,
             "busy": self._busy[-1] if self._busy else None,

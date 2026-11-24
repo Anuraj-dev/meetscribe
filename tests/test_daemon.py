@@ -492,3 +492,95 @@ def test_finish_refines_translates_and_refine_reruns_from_the_live_transcript(tm
             assert [s.english for s in md.segments()] == ["EN(एक दो)"]
 
     run(body())
+
+
+def meet_event(muted: bool | None = True, in_call: bool = True) -> dict:
+    """A `meet_state` event as the extension sends it."""
+    return {
+        "v": 1,
+        "type": "meet_state",
+        "reason": "change",
+        "ts": 1_700_000_000_000,
+        "session": "tab-1",
+        "code": "abc-defg-hij" if in_call else None,
+        "in_call": in_call,
+        "muted": muted if in_call else None,
+    }
+
+
+def test_mic_speech_while_muted_in_meet_is_dropped_before_transcription(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            assert (await call(cfg, "screen_event", event=meet_event(muted=True)))["accepted"] is True
+            rec.emit("me", voice(0, n=16000))  # 0-1 s, muted
+            await until(lambda: daemon._active.fed["me"] >= 1.0)
+            await call(cfg, "screen_event", event=meet_event(muted=False))
+            rec.emit("me", voice(0, n=16000))  # 1-2 s, mic on
+            rec.emit("others", voice(1))  # remote audio is never gated
+            state = await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            assert state["meet"] == {"in_call": True, "muted": False, "code": "abc-defg-hij"}
+            assert world.transcriber.calls == 2  # the muted chunk never reached Whisper
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+
+        md = world.store.dirs[mid]
+        assert sorted((s.track, s.t0) for s in md.segments()) == [("me", 1.0), ("others", 0.0)]
+        assert [(r["t"], r["event"]["muted"]) for r in md.screen_events] == [(0.0, True), (1.0, False)]
+        assert all(isinstance(r["received_at"], float) for r in md.screen_events)
+
+    run(body())
+
+
+def test_mic_speech_is_kept_without_a_fresh_meet_report(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            rec.emit("me", voice(0, n=1600))  # 0-0.1 s: no extension yet, kept
+            await until(lambda: daemon._active.fed["me"] >= 0.1)
+            await call(cfg, "screen_event", event=meet_event(muted=True))
+            rec.emit("me", voice(0, n=16000 * 6))  # 0.1-6.1 s: inside the report's 6 s window, dropped
+            rec.emit("me", voice(0, n=16000))  # 6.1-7.1 s: no heartbeat came, the report is stale, kept
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 2)
+            assert world.transcriber.calls == 2
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+
+        assert [round(s.t0, 1) for s in world.store.dirs[mid].segments()] == [0.0, 6.1]
+
+    run(body())
+
+
+def test_screen_events_outside_a_recording_are_ignored_and_bad_ones_refused(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)):
+            assert (await call(cfg, "screen_event", event=meet_event()))["accepted"] is False
+            assert (await call(cfg, "status"))["state"]["meet"] is None
+            with pytest.raises(ipc.IpcError, match="bad screen event: in_call"):
+                await call(cfg, "screen_event", event={"type": "meet_state"})
+            with pytest.raises(ipc.IpcError, match="bad screen event: event must be an object"):
+                await call(cfg, "screen_event")
+
+            mid = (await call(cfg, "start"))["meeting_id"]
+            assert (await call(cfg, "status"))["state"]["meet"] is None  # recording, nothing reported yet
+            await call(cfg, "screen_event", event=meet_event(muted=None))
+            assert (await call(cfg, "status"))["state"]["meet"] == {"in_call": True, "muted": None, "code": "abc-defg-hij"}
+            await call(cfg, "screen_event", event=meet_event(in_call=False))
+            assert (await call(cfg, "status"))["state"]["meet"] is None
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+
+        assert [r["event"]["in_call"] for r in world.store.dirs[mid].screen_events] == [True, False]
+
+    run(body())
