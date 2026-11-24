@@ -26,7 +26,7 @@ A background daemon does the work. The `meetscribe` CLI, the terminal UI and an 
 ## What you get
 
 - **Two tracks, saved as you go.** One ffmpeg process records your default microphone as `me`, and another records the default monitor source as `others`. Each track is written to Opus at 32 kbps while it records, so the audio survives a crash.
-- **Live Hinglish transcript.** Silero VAD cuts each track into speech chunks of up to 15 seconds. Whisper-Hindi2Hinglish-Prime transcribes them on CUDA in float16 and writes Roman-script Hinglish. Names in `stt.keyterms` bias Whisper toward your spellings.
+- **Live Hinglish transcript.** Silero VAD cuts each track into speech chunks of up to 15 seconds. Whisper-Hindi2Hinglish-Apex transcribes them on CUDA in int8_float16 and writes Roman-script Hinglish. Names in `stt.keyterms` bias Whisper toward your spellings.
 - **Speakers from voices.** TitaNet-small makes a voice embedding for each remote chunk. A chunk joins an existing speaker at a cosine of 0.5 or higher. Rename a speaker with `meetscribe rename`. Add `--remember` while the meeting is recording, and later meetings name that voice automatically at 0.6 or higher.
 - **Refined when you stop.** Remote chunks are clustered offline over the whole meeting, and the saved audio is transcribed again. With `stt.language = "auto"`, each window is decoded in every allowed language, and the most confident decode wins.
 - **Notes you can check.** Groq returns decisions, action items, open questions and who-said-what as JSON, and each item cites a transcript time. meetscribe drops any item whose time is not within 15 seconds of a real transcript line, then renders the Markdown itself.
@@ -61,10 +61,25 @@ meetscribe does not download models. Put these files at the default paths, or ch
 
 | Model | Default path | Used for |
 | --- | --- | --- |
-| Whisper-Hindi2Hinglish-Prime, CTranslate2 build of Hub84/faster-whisper-hinglish-prime | `~/.local/share/meetscribe/models/whisper-hinglish-prime` | Live and refined transcript |
+| Whisper-Hindi2Hinglish-Apex, converted to CTranslate2 (below) | `~/.local/share/meetscribe/models/whisper-hinglish-apex` | Live and refined transcript |
 | Silero VAD | `~/.local/share/meetscribe/models/sherpa/silero_vad.onnx` | Speech chunks |
 | NeMo TitaNet-small | `~/.local/share/meetscribe/models/sherpa/nemo_en_titanet_small.onnx` | Speaker voices |
 | MiniCPM5-2B, Q4_K_M GGUF | `~/.lmstudio/models/openbmb/MiniCPM5-2B-GGUF/MiniCPM5-2B-Q4_K_M.gguf` | English pass, and local notes |
+
+Apex has no published CTranslate2 build. Convert it once, in a throwaway venv so meetscribe's own environment stays small:
+
+```sh
+uv venv --python 3.12 /tmp/ct2-conv
+uv pip install --python /tmp/ct2-conv/bin/python ctranslate2==4.8.2 transformers==4.56.1 torch==2.9.1 \
+  --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match
+hf download Oriserve/Whisper-Hindi2Hinglish-Apex --revision f3214eed20b4e4d4144e739982d911f87b9cb223 \
+  --local-dir /tmp/apex-hf --include "model.safetensors" --include "*.json"
+/tmp/ct2-conv/bin/ct2-transformers-converter --model /tmp/apex-hf \
+  --output_dir ~/.local/share/meetscribe/models/whisper-hinglish-apex \
+  --copy_files tokenizer.json preprocessor_config.json --quantization float16 --low_cpu_mem_usage
+```
+
+To use Whisper-Hindi2Hinglish-Prime instead (CTranslate2 build: Hub84/faster-whisper-hinglish-prime), set `stt.model` to its folder and `stt.compute_type = "float16"`.
 
 ### Groq key
 

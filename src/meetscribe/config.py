@@ -40,13 +40,15 @@ class VadConfig:
 
 @dataclass
 class SttConfig:
-    # Oriserve Whisper-Hindi2Hinglish-Prime (large-v3 fine-tuned to write Hinglish in Latin
-    # script), CTranslate2 build from Hub84/faster-whisper-hinglish-prime. On the 2026-11-12
-    # meeting it gave Roman Hinglish on every window at 19x real time; stock large-v3-turbo with
-    # a romanized prompt still wrote Devanagari on 77 of 366 windows.
-    model: str = str(MODELS / "whisper-hinglish-prime")
+    # Oriserve Whisper-Hindi2Hinglish-Apex (a large-v3-turbo-shaped fine-tune that writes
+    # Hinglish in Latin script), converted to CTranslate2 float16 and run as int8_float16. On
+    # VOISU's 40 English + 40 Hinglish clips it matched Hindi2Hinglish-Prime fp16 within noise
+    # (normalised WER 13.5% vs 14.9% English, 34.1% vs 32.6% Hinglish), added no words on
+    # silence where Prime added 41-50, and peaked at 1.3 GB of VRAM against 5.1 GB.
+    # See docs/research/2026-11-24-stt-model-screen.md. Prime still works: point `model` at it.
+    model: str = str(MODELS / "whisper-hinglish-apex")
     device: str = "cuda"
-    compute_type: str = "float16"
+    compute_type: str = "int8_float16"
     # The Hinglish fine-tunes are trained with the English language token, so "en" is their
     # Hinglish mode. For stock Whisper, "hi" plus a romanized `initial_prompt` is the closest
     # equivalent. Detecting the language per chunk ("auto") picked wrong on over half the chunks.
