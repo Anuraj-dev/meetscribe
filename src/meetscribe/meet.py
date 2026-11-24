@@ -73,76 +73,95 @@ def parse_event(raw: Any) -> MeetEvent:
     )
 
 
+@dataclass
+class _Tab:
+    event: MeetEvent  # its latest in-call report
+    t: float  # when that report arrived, in seconds of mic audio fed
+    arrived: float  # the same moment on the monotonic clock
+
+
 class MuteTimeline:
     """Spans of the mic track during which Meet said the user's mic was muted.
 
-    `report(t, ...)` must be called with non-decreasing `t` (seconds of mic audio fed).
+    Each Meet tab (its `session`) is tracked on its own. The mic counts as muted only while
+    every tab still in a call says muted: two tabs that disagree keep speech, because it is
+    not known which call is being recorded. A tab stops counting STALE_S after its last
+    report, on the mic clock and on the wall clock, so neither a stalled mic nor a silent
+    extension can stretch a mute.
+
+    `report(t, ...)` and `expire(t, ...)` must be called with non-decreasing `t`.
     """
 
     def __init__(self, stale_s: float = STALE_S) -> None:
         self.stale_s = stale_s
         self._closed: list[tuple[float, float]] = []
         self._open: float | None = None  # start of the muted span still being reported
-        self._last_t = 0.0
-        self._session: str | None = None
-        self._last: MeetEvent | None = None  # the latest in-call report
-        self._arrived: float | None = None  # monotonic time of that report
+        self._last_t = 0.0  # mic time of the latest report from any tab
+        self._tabs: dict[str, _Tab] = {}
+
+    def add_span(self, t0: float, t1: float) -> None:
+        """A span known to be muted in advance, e.g. from the saved meeting a replay plays."""
+        if t1 > t0:
+            self._closed.append((t0, t1))
 
     def report(self, t: float, event: MeetEvent, now: float) -> bool:
-        """Apply one event. Returns True when the visible state (in call, muted, code) changed.
+        """Apply one event. Returns True when the visible state (`current`) changed.
 
-        `now` is a monotonic clock reading, used only for `current()`.
+        `now` is a monotonic clock reading.
         """
-        if not event.in_call:
-            # Another tab leaving a call must not end the one being tracked.
-            if self._last is None or (event.session and self._session and event.session != self._session):
-                return False
-            self._close(t)
-            self._last = None
-            self._session = None
-            self._arrived = None
-            return True
-        before = self._visible()
-        muted = event.muted is True
-        if self._open is not None:
-            continuing = muted and t - self._last_t <= self.stale_s and event.session == self._session
-            if not continuing:
-                self._close(t)
+        before = self.current(now)
+        self.expire(t, now)
+        key = event.session or ""
+        if event.in_call:
+            self._tabs[key] = _Tab(event, t, now)
+        elif self._tabs.pop(key, None) is None:
+            return False  # a tab that was never tracked left a call
+        self._last_t = max(self._last_t, t)
+        self._update(t)
+        return self.current(now) != before
+
+    def expire(self, t: float, now: float) -> None:
+        """Forget tabs that have gone quiet. Call it as mic audio arrives."""
+        stale = [
+            k for k, tab in self._tabs.items() if t - tab.t > self.stale_s or now - tab.arrived > self.stale_s
+        ]
+        for k in stale:
+            del self._tabs[k]
+        if stale:
+            self._update(t)
+
+    def _update(self, t: float) -> None:
+        muted = bool(self._tabs) and all(tab.event.muted is True for tab in self._tabs.values())
         if muted and self._open is None:
             self._open = t
-        self._last_t = t
-        self._session = event.session
-        self._last = event
-        self._arrived = now
-        return self._visible() != before
+        elif not muted and self._open is not None:
+            self._close(t)
 
     def _close(self, t: float) -> None:
-        if self._open is None:
-            return
+        assert self._open is not None
         end = min(t, self._last_t + self.stale_s)
         if end > self._open:
             self._closed.append((self._open, end))
         self._open = None
 
-    def _spans(self) -> list[tuple[float, float]]:
+    def spans(self) -> list[tuple[float, float]]:
         if self._open is None:
-            return self._closed
+            return list(self._closed)
         return [*self._closed, (self._open, self._last_t + self.stale_s)]
 
     def muted_share(self, t0: float, t1: float) -> float:
         """The fraction of [t0, t1] inside a muted span; 0.0 for an empty interval."""
         if t1 <= t0:
             return 0.0
-        covered = sum(max(0.0, min(t1, b) - max(t0, a)) for a, b in self._spans())
+        covered = sum(max(0.0, min(t1, b) - max(t0, a)) for a, b in self.spans())
         return min(1.0, covered / (t1 - t0))
 
-    def _visible(self) -> tuple[Any, ...] | None:
-        if self._last is None:
-            return None
-        return (self._last.in_call, self._last.muted, self._last.code)
-
     def current(self, now: float) -> dict[str, Any] | None:
-        """The latest in-call state, or None when nothing fresh was reported."""
-        if self._last is None or self._arrived is None or now - self._arrived > self.stale_s:
+        """The fresh in-call state, or None when no tab reported recently. `muted` is None
+        when tabs disagree or the page could not read the mic button."""
+        fresh = [tab for tab in self._tabs.values() if now - tab.arrived <= self.stale_s]
+        if not fresh:
             return None
-        return {"in_call": True, "muted": self._last.muted, "code": self._last.code}
+        states = {tab.event.muted for tab in fresh}
+        latest = max(fresh, key=lambda tab: tab.arrived)
+        return {"in_call": True, "muted": states.pop() if len(states) == 1 else None, "code": latest.event.code}

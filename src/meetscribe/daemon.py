@@ -29,7 +29,7 @@ import numpy as np
 from meetscribe import ipc
 from meetscribe.config import Config
 from meetscribe.ipc import CommandError, Connection, Msg
-from meetscribe.meet import MUTED_DROP_SHARE, MuteTimeline, parse_event
+from meetscribe.meet import MUTED_DROP_SHARE, STALE_S, MeetEvent, MuteTimeline, parse_event
 from meetscribe.models import TRACKS, Mark, MeetingMeta, Notes, NotesKind, Segment, Speaker, Track
 from meetscribe.timing import log_stage, timed
 from meetscribe.window import Decoded, Window, Windower, runs, text_of
@@ -127,7 +127,10 @@ class Backends:
     # re-clusters (uses the transcriber and embedder). `translate` adds English text to each
     # segment (uses the LLM).
     relabel: Callable[[list[Decoded], dict[str, Speaker]], tuple[list[Segment], dict[str, Speaker]]] | None = None
-    refine: Callable[[Path, list[Segment], dict[str, Speaker]], tuple[list[Segment], dict[str, Speaker]]] | None = None
+    # (audio dir, live segments, live speakers, muted mic spans to skip)
+    refine: Callable[
+        [Path, list[Segment], dict[str, Speaker], list[list[float]]], tuple[list[Segment], dict[str, Speaker]]
+    ] | None = None
     translate: Callable[[list[Segment], dict[str, Speaker]], list[Segment]] | None = None
 
 
@@ -153,6 +156,7 @@ class _Active:
     error: str | None = None
     stopping: bool = False
     stopped_at: float = 0.0  # monotonic time of the stop, for stage timing
+    started: asyncio.Future | None = None  # capture start; finishing waits for it
     finish: asyncio.Task | None = None
     worker: asyncio.Task | None = None
     live: asyncio.Task | None = None
@@ -169,6 +173,11 @@ class Daemon:
         self._busy: list[str] = []
         self._notes: tuple[str, Notes] | None = None
         self._last_meeting: dict[str, Any] | None = None
+        # The latest in-call report per Meet tab, kept while idle too, so a meeting started
+        # while already muted is gated before the next heartbeat. (event, monotonic arrival)
+        self._meet_seen: dict[str, tuple[MeetEvent, float]] = {}
+        # Meetings whose transcript and notes a background job is rewriting; one job each.
+        self._polishing: set[str] = set()
         self._subs: set[asyncio.Queue[Msg | None]] = set()
         self._jobs: set[asyncio.Task] = set()
         self._llm_lock = asyncio.Lock()
@@ -326,28 +335,47 @@ class Daemon:
             stop_event=asyncio.Event(),
             replay=replay is not None,
         )
+        if replay is not None:
+            # The live browser says nothing about replayed audio; the saved meeting's own
+            # muted spans gate its mic track instead.
+            for a, b in _saved_muted_spans(Path(replay)):
+                active.meet.add_span(a, b)
+        else:
+            now = time.monotonic()
+            for event, arrived in self._meet_seen.values():
+                if now - arrived <= STALE_S:
+                    active.meet.report(0.0, event, arrived)
         # Publish the meeting before capture starts, so the first audio callback is not dropped.
         self._active = active
+        # A stop during startup waits for this, so it never races the recorder's start.
+        active.started = asyncio.ensure_future(self._start_capture(active))
+        try:
+            await asyncio.shield(active.started)
+        except Exception as e:
+            raise CommandError(f"could not start capture: {e}") from None
+        return {"meeting_id": meta.id}
+
+    async def _start_capture(self, active: _Active) -> None:
+        """Start the recorder and the meeting's workers. On failure, undo the start and raise."""
         try:
             # A replay decodes its audio in start(); keep that off the event loop.
-            await asyncio.to_thread(recorder.start)
+            await asyncio.to_thread(active.recorder.start)
         except Exception as e:
             with contextlib.suppress(Exception):
-                recorder.stop()
-            self._active = None
-            meta.status = "failed"
-            meta.ended_at = time.time()
-            meta.error = str(e)
-            md.save_meta(meta)
+                await asyncio.to_thread(active.recorder.stop)
+            if self._active is active:
+                self._active = None
+            active.meta.status = "failed"
+            active.meta.ended_at = time.time()
+            active.meta.error = str(e)
+            active.md.save_meta(active.meta)
             self._error = f"capture failed: {e}"
             self._publish()
-            raise CommandError(f"could not start capture: {e}") from None
-
+            raise
         self._error = None
         active.worker = self._spawn(self._transcribe_loop(active))
         active.live = self._spawn(self._live_loop(active))
         self._publish()
-        return {"meeting_id": meta.id}
 
     async def _cmd_stop(self, req: Msg, conn: Connection) -> Msg:
         active = self._active
@@ -388,8 +416,9 @@ class Daemon:
         """Redo a finished meeting's end-of-meeting passes (refine, English, final notes)."""
         await self._backends_ready()
         md, active = self._resolve(_opt_str(req.get("meeting_id")))
-        if active is not None:
+        if active is not None or md.id in self._polishing:
             raise CommandError("that meeting is still recording or finalizing")
+        self._polishing.add(md.id)
         self._spawn(self._refine_job(md))
         return {"queued": True}
 
@@ -401,6 +430,8 @@ class Daemon:
             log.exception("refining %s failed", md.id)
             self._error = f"refine failed: {e}"
             self._publish()
+        finally:
+            self._polishing.discard(md.id)
 
     async def _cmd_rename_speaker(self, req: Msg, conn: Connection) -> Msg:
         await self._backends_ready()
@@ -462,12 +493,19 @@ class Daemon:
             event = parse_event(req.get("event"))
         except ValueError as e:
             raise CommandError(f"bad screen event: {e}") from None
+        now = time.monotonic()
+        seen = {k: v for k, v in self._meet_seen.items() if now - v[1] <= STALE_S}
+        if event.in_call:
+            seen[event.session or ""] = (event, now)
+        else:
+            seen.pop(event.session or "", None)
+        self._meet_seen = seen
         active = self._active
-        if active is None or active.stopping:
+        if active is None or active.stopping or active.replay:
             return {"accepted": False}
         t = active.fed["me"]
         active.md.append_screen_event({"t": round(t, 3), "received_at": time.time(), "event": req["event"]})
-        if active.meet.report(t, event, time.monotonic()):
+        if active.meet.report(t, event, now):
             if event.in_call:
                 log.info("meet %s: mic %s at %.1fs", event.code, {True: "muted", False: "on", None: "unknown"}[event.muted], t)
             else:
@@ -492,6 +530,8 @@ class Daemon:
     def _feed(self, active: _Active, track: Track, samples: np.ndarray) -> None:
         if active.worker is not None and active.worker.done():
             return  # the meeting is drained; nothing reads these windows any more
+        # A Meet tab that went quiet stops gating, even when the mic clock stood still.
+        active.meet.expire(active.fed["me"], time.monotonic())
         active.fed[track] += len(samples) / self.cfg.audio.sample_rate
         segmenter = active.segmenters[track]
         for chunk in segmenter.feed(samples):
@@ -506,6 +546,9 @@ class Daemon:
             # Meet events are stamped on the mic's sample clock as they arrive, so every
             # report up to chunk.t1 is already in the timeline here.
             log.info("dropped mic speech %.1f-%.1fs: muted in Meet", chunk.t0, chunk.t1)
+            # Saved, so a later re-decode of the mic audio (refine, replay) skips it too.
+            active.meta.muted_spans.append([round(chunk.t0, 3), round(chunk.t1, 3)])
+            active.md.save_meta(active.meta)
             return
         self._queue(active, active.windowers[chunk.track].add(chunk))
 
@@ -599,6 +642,11 @@ class Daemon:
     async def _finish(self, active: _Active) -> None:
         """Drain and save the meeting, free the daemon for the next one, then write final notes."""
         md, meta = active.md, active.meta
+        if active.started is not None:
+            try:
+                await active.started
+            except Exception:
+                return  # the start failed and already undid itself
         # Measured from the stop itself: a busy event loop can start this task seconds later.
         t_stop = active.stopped_at or time.monotonic()
         log_stage("stop.scheduled", time.monotonic() - t_stop)
@@ -635,6 +683,7 @@ class Daemon:
             md.save_meta(meta)
             self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": None}
             log_stage("stop.saved", time.monotonic() - t_stop)
+            self._polishing.add(meta.id)  # before _active is released, so refine cannot slip in
             # Busy until the final notes exist, so no state between here and there reads as
             # "idle with nothing in flight" while the notes are still to come.
             self._busy.append(FINISHING)
@@ -666,8 +715,11 @@ class Daemon:
                     fresh.error = fresh.error or f"final notes failed: {e}"
                     md.save_meta(fresh)
             log_stage("stop.to_final_notes", time.monotonic() - t_stop)
-            self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
+            if self._last_meeting is not None and self._last_meeting["id"] == meta.id:
+                # A meeting stopped after this one is the latest; do not point back here.
+                self._last_meeting = {"id": meta.id, "title": meta.title, "notes_path": notes_path}
         finally:
+            self._polishing.discard(meta.id)
             self._busy.remove(FINISHING)
         self._emit("meeting_done", {"meeting_id": meta.id, "notes_path": notes_path})
         if active.error and self._active is None:
@@ -704,7 +756,7 @@ class Daemon:
             async with self._stt_lock:
                 with self._busy_as("refining transcript"), timed("refine", segments=len(segments)) as f:
                     segments, speakers = await asyncio.to_thread(
-                        backends.refine, md.audio_dir(), segments, speakers
+                        backends.refine, md.audio_dir(), segments, speakers, meta.muted_spans
                     )
                     f["refined"] = len(segments)
             if t_stop is not None:
@@ -750,20 +802,21 @@ class Daemon:
     async def _make_notes(self, md: MeetingDirLike, active: _Active | None, kind: NotesKind) -> tuple[Notes, Path]:
         """Generate, store and announce notes. One LLM call at a time."""
         summarizer = self._require().summarizer
-        if active is not None:
-            mid = active.meta.id
-            segments = list(active.segments)
-            speakers = dict(active.tracker.speakers)
-            marks = list(active.meta.marks)
-            title = active.meta.title
-        else:
-            meta, segments = await asyncio.to_thread(lambda: (md.meta(), md.segments()))
-            mid, speakers, marks, title = meta.id, dict(meta.speakers), list(meta.marks), meta.title
-        previous: Notes | None = None
-        if kind == "live":
-            previous = await asyncio.to_thread(md.read_notes, "live")
-
+        # Snapshot under the lock: two live passes queued together (timer and a manual
+        # refresh) then see each other's notes instead of both summarizing the same lines.
         async with self._llm_lock:
+            if active is not None:
+                mid = active.meta.id
+                segments = list(active.segments)
+                speakers = dict(active.tracker.speakers)
+                marks = list(active.meta.marks)
+                title = active.meta.title
+            else:
+                meta, segments = await asyncio.to_thread(lambda: (md.meta(), md.segments()))
+                mid, speakers, marks, title = meta.id, dict(meta.speakers), list(meta.marks), meta.title
+            previous: Notes | None = None
+            if kind == "live":
+                previous = await asyncio.to_thread(md.read_notes, "live")
             with self._busy_as("writing notes"):
                 if kind == "live":
                     notes = await asyncio.to_thread(summarizer.live, segments, speakers, previous)
@@ -937,6 +990,14 @@ async def _client_gone(conn: Connection) -> None:
         await conn.disconnected()
 
 
+def _saved_muted_spans(audio_dir: Path) -> list[list[float]]:
+    """The muted mic spans of the saved meeting whose audio dir a replay plays; [] if unknown."""
+    try:
+        return MeetingMeta.from_dict(json.loads((audio_dir.parent / "meta.json").read_text(encoding="utf-8"))).muted_spans
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
 def _opt_str(value: Any) -> str | None:
     if value is None:
         return None
@@ -1064,7 +1125,7 @@ def load_backends(cfg: Config) -> Backends:
     embedder = speakers.Embedder(cfg.speakers)
 
     def refine_meeting(
-        audio_dir: Path, segments: list[Segment], live: dict[str, Speaker]
+        audio_dir: Path, segments: list[Segment], live: dict[str, Speaker], muted: list[list[float]]
     ) -> tuple[list[Segment], dict[str, Speaker]]:
         from meetscribe import refine
 
@@ -1075,6 +1136,10 @@ def load_backends(cfg: Config) -> Backends:
             with timed("refine.decode", track=track) as f:
                 audio[track] = refine.decode_audio(path) if path.exists() else np.zeros(0, dtype=np.float32)
                 f["audio_s"] = len(audio[track]) / 16000
+        if muted:  # dropped live because Meet said muted; keep it out of the re-decode
+            audio["me"] = audio["me"].copy()  # decode_audio's buffer is read-only
+            for a, b in muted:
+                audio["me"][max(int(a * 16000), 0) : int(b * 16000)] = 0.0
         langs = cfg.stt.languages if cfg.stt.language == "auto" else [cfg.stt.language]
         return refine.refine(audio, segments, live, transcriber, embedder, cfg.speakers, langs, voicebook)
 

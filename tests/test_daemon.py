@@ -467,7 +467,7 @@ def test_stop_relabels_without_whisper_and_refine_re_decodes(tmp_path):
         merged = Segment(1, words[0][0], words[-1][1], "others", "s1", text_of(words), "hi", words=words)
         return [merged], {"me": speakers["me"], "s1": Speaker("s1", "Speaker 1", "others")}
 
-    def refine(audio_dir: Path, segments: list[Segment], speakers: dict[str, Speaker]):
+    def refine(audio_dir: Path, segments: list[Segment], speakers: dict[str, Speaker], muted: list[list[float]]):
         refine_inputs.append([s.text for s in segments])
         return segments, speakers
 
@@ -565,6 +565,8 @@ def test_mic_speech_while_muted_in_meet_is_dropped_before_transcription(tmp_path
 
         md = world.store.dirs[mid]
         assert sorted((s.track, s.t0) for s in md.segments()) == [("me", 2.0), ("others", 0.0)]
+        # Saved, so a re-decode of the mic audio can skip what Meet had muted.
+        assert md.meta().muted_spans == [[0.0, 1.0]]
         assert [(r["t"], r["event"]["muted"]) for r in md.screen_events] == [(0.0, True), (2.0, False)]
         assert all(isinstance(r["received_at"], float) for r in md.screen_events)
 
@@ -595,6 +597,72 @@ def test_mic_speech_is_kept_without_a_fresh_meet_report(tmp_path):
     run(body())
 
 
+def test_a_stop_during_capture_start_waits_for_the_start(tmp_path, monkeypatch):
+    from tests.fakes import FakeRecorder
+
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    gate, order = threading.Event(), []
+    real_start, real_stop = FakeRecorder.start, FakeRecorder.stop
+
+    def slow_start(self):
+        gate.wait(5)
+        order.append("start")
+        real_start(self)
+
+    def stop(self):
+        order.append("stop")
+        real_stop(self)
+
+    monkeypatch.setattr(FakeRecorder, "start", slow_start)
+    monkeypatch.setattr(FakeRecorder, "stop", stop)
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            starting = asyncio.ensure_future(call(cfg, "start"))
+            await until(lambda: daemon._active is not None)
+            await call(cfg, "stop")
+            await asyncio.sleep(0.1)
+            assert order == []  # the stop waits; nothing stopped a recorder that never started
+            gate.set()
+            await starting
+            await wait_for_state(cfg, settled)
+        assert order == ["start", "stop"]
+
+    run(body())
+
+
+def test_refine_skips_the_saved_muted_spans(tmp_path):
+    cfg = make_cfg(tmp_path)
+    backends, world = make_backends(tmp_path / "meetings")
+    seen: list[list[list[float]]] = []
+
+    def refine(audio_dir: Path, segments, speakers, muted):
+        seen.append(muted)
+        return segments, speakers
+
+    backends.refine = refine
+
+    async def body():
+        async with serving(cfg, backends_loader(backends)) as daemon:
+            mid = (await call(cfg, "start"))["meeting_id"]
+            rec = world.recorders[0]
+            await call(cfg, "screen_event", event=meet_event(muted=True))
+            rec.emit("me", voice(0, n=16000))  # dropped
+            await until(lambda: daemon._active.fed["me"] >= 2.0)
+            await call(cfg, "screen_event", event=meet_event(muted=False))
+            rec.emit("me", voice(0, n=16000))  # kept
+            await wait_for_state(cfg, lambda s: s["meeting"] is not None and s["meeting"]["segments"] == 1)
+            await call(cfg, "stop")
+            await wait_for_state(cfg, settled)
+            await call(cfg, "refine", meeting_id=mid)
+            await until(lambda: bool(seen))
+            await wait_for_state(cfg, settled)
+        assert seen == [[[0.0, 1.0]]]
+
+    run(body())
+
+
 def test_screen_events_outside_a_recording_are_ignored_and_bad_ones_refused(tmp_path):
     cfg = make_cfg(tmp_path)
     backends, world = make_backends(tmp_path / "meetings")
@@ -609,7 +677,9 @@ def test_screen_events_outside_a_recording_are_ignored_and_bad_ones_refused(tmp_
                 await call(cfg, "screen_event")
 
             mid = (await call(cfg, "start"))["meeting_id"]
-            assert (await call(cfg, "status"))["state"]["meet"] is None  # recording, nothing reported yet
+            # The fresh report from before the start carries over: a meeting started while
+            # muted is gated before the next heartbeat.
+            assert (await call(cfg, "status"))["state"]["meet"] == {"in_call": True, "muted": True, "code": "abc-defg-hij"}
             await call(cfg, "screen_event", event=meet_event(muted=None))
             assert (await call(cfg, "status"))["state"]["meet"] == {"in_call": True, "muted": None, "code": "abc-defg-hij"}
             await call(cfg, "screen_event", event=meet_event(in_call=False))

@@ -91,6 +91,9 @@ class MeetingMeta:
     stt_model: str = ""
     llm_model: str = ""
     error: str | None = None
+    # [t0, t1] of mic speech dropped because Meet said the mic was muted, in mic seconds.
+    # Anything that decodes the saved mic audio again must skip these.
+    muted_spans: list[list[float]] = field(default_factory=list)
 
     @property
     def duration_s(self) -> float | None:
@@ -115,6 +118,7 @@ class MeetingMeta:
             stt_model=d.get("stt_model", ""),
             llm_model=d.get("llm_model", ""),
             error=d.get("error"),
+            muted_spans=[[float(a), float(b)] for a, b in d.get("muted_spans", [])],
         )
 
 

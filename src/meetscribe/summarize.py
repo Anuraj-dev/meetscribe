@@ -364,7 +364,14 @@ def cloud_notes(
         reply = ask(CLOUD_MERGE_SYSTEM, json.dumps({"parts": part_replies}, ensure_ascii=False), think)
     names = {sp.name for sp in speakers.values()} | {s.speaker_id for s in segments if s.speaker_id not in speakers}
     markdown = render_cloud_notes(reply, names)
-    return Notes(kind=kind, markdown=clean_notes(markdown, segments, speakers), generated_at=time.time(), upto_t=upto)
+    return Notes(
+        kind=kind,
+        markdown=clean_notes(markdown, segments, speakers),
+        generated_at=time.time(),
+        upto_t=upto,
+        # Covered, so a later local fallback only summarizes what came after.
+        upto_id=max((s.id for s in segments), default=0),
+    )
 
 
 def rename_in_notes(notes: Notes, old: str, new: str) -> Notes:

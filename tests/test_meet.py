@@ -43,7 +43,7 @@ def test_parse_event_rejects_bad_input(event, message):
 
 def test_muted_report_covers_the_timeline_until_unmute():
     tl = MuteTimeline()
-    assert tl.report(10.0, ev(muted=True), now=0.0)
+    assert tl.report(10.0, ev(muted=True), now=10.0)
     for t in (12.0, 14.0, 16.0):
         assert not tl.report(t, ev(muted=True), now=t)  # heartbeats change nothing visible
     assert tl.report(17.0, ev(muted=False), now=17.0)
@@ -102,3 +102,33 @@ def test_current_is_the_latest_fresh_in_call_state():
     tl.report(0.0, ev(muted=False), now=100.0)
     assert tl.current(now=101.0) == {"in_call": True, "muted": False, "code": "abc-defg-hij"}
     assert tl.current(now=100.0 + STALE_S + 0.1) is None
+
+
+def test_tabs_that_disagree_keep_speech():
+    tl = MuteTimeline()
+    tl.report(0.0, ev(muted=False, session="tab-a"), now=0.0)  # the call being recorded
+    tl.report(1.0, ev(muted=True, session="tab-b"), now=1.0)  # another call, muted
+    for t in (2.0, 3.0, 4.0):
+        tl.report(t, ev(muted=True, session="tab-b"), now=t)
+        tl.report(t, ev(muted=False, session="tab-a"), now=t)
+    assert tl.muted_share(0.0, 5.0) == 0.0
+    assert tl.current(now=4.0)["muted"] is None
+    # Once tab-a leaves, tab-b alone says muted.
+    tl.report(5.0, ev(in_call=False, session="tab-a"), now=5.0)
+    assert tl.muted_share(5.0, 7.0) == 1.0
+
+
+def test_a_mute_ends_on_the_wall_clock_when_the_mic_stalls():
+    tl = MuteTimeline()
+    tl.report(10.0, ev(muted=True), now=100.0)
+    # The mic delivers nothing for 11 s and no report arrives; audio resumes at 10.0 s.
+    tl.expire(10.0, now=111.0)
+    assert tl.muted_share(10.0, 12.0) == 0.0
+    assert tl.current(now=111.0) is None
+
+
+def test_known_spans_are_muted_without_reports():
+    tl = MuteTimeline()
+    tl.add_span(3.0, 5.0)
+    assert tl.muted_share(3.0, 5.0) == 1.0
+    assert tl.spans() == [(3.0, 5.0)]
